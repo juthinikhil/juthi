@@ -1,0 +1,19 @@
+# Binaries
+/juthi
+/bin/
+dist/
+
+# Local config, sessions & RAG index
+config.json
+.juthi_rag.json
+.juthi_sessions/
+.juthi_last.txt
+*.log
+
+# Secrets / OS / Editor
+.env
+.env.*
+!.env.example
+.DS_Store
+.vscode/
+.idea/

@@ -1,0 +1,493 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"juthi/internal/client"
+	"juthi/internal/config"
+	"juthi/internal/engine"
+	"juthi/internal/rag"
+	"juthi/internal/session"
+	"juthi/internal/tools"
+	"juthi/internal/tui"
+)
+
+func printHelp() {
+	fmt.Println(`juthi — Go + Bubble Tea AI CLI for local llama-server + BM25 RAG
+
+Usage:
+  juthi                         Open Bubble Tea TUI (starts engine if needed)
+  juthi init                    Create ~/.config/juthi/config.json template
+  juthi "your prompt"           One-shot query (also supports piped stdin!)
+  cat err.log | juthi "fix?"    Pipe any log/file/diff into a prompt
+  juthi -p "your prompt"        One-shot query
+  juthi -r [name]               Resume last (or named) saved session in TUI
+  juthi sessions                List saved sessions
+  juthi index [paths...]        Build BM25 RAG index (uses config.json paths)
+  juthi search "query"          Instant BM25 search (<1 ms, 0 VRAM)
+  juthi rag-stats               Show RAG index size, chunks, terms, backup
+  juthi start [model]           Start direct CUDA llama-server engine
+  juthi stop                    Stop llama-server & free VRAM
+  juthi status                  Show health, active model, VRAM, endpoint
+
+Flags:
+  -m, --model <key|id>          Model preset from config.json
+  --think off|low|med|high      Reasoning effort override
+  --temp <0..2>                 Sampling temperature (default: 0.3)
+  --max-tokens N                Max output tokens (default: 2048)
+  --system "prompt"             Custom system prompt override
+  --rag                         Auto-inject top 3 RAG chunks
+  --ops                         Include ops_context from config.json
+  -f, --file <path>             Attach file into prompt (one-shot or TUI)
+  --no-tools                    Disable tool calls
+  --show-think                  Show reasoning tokens
+  -y, --yes                     Auto-approve bash calls
+  -r, --resume [name]           Resume saved session (default: last)
+  --save <name>                 Save one-shot conversation to session
+
+Config:
+  ` + config.Path())
+}
+
+func main() {
+	app := config.Load()
+	preset := engine.DefaultPreset(app)
+	thinkOverride := ""
+	ops := false
+	useRAG := false
+	useTools := true
+	showThink := false
+	autoYes := false
+	maxTokens := 2048
+	temperature := 0.3
+	systemExtra := ""
+	resumeName := ""
+	saveName := ""
+	attachFile := ""
+	cmd := ""
+	prompt := ""
+	var extraPaths []string
+
+	args := os.Args[1:]
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-h", "--help", "help":
+			printHelp()
+			return
+		case "init", "start", "stop", "status", "index", "search", "sessions", "rag-stats":
+			if cmd == "" {
+				cmd = args[i]
+				if cmd == "start" && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+					p, ok := engine.ParsePreset(app, args[i+1])
+					if !ok {
+						fatal("unknown model `%s` (check %s)", args[i+1], config.Path())
+					}
+					preset = p
+					i++
+				} else if cmd == "index" {
+					for i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+						i++
+						extraPaths = append(extraPaths, args[i])
+					}
+				} else if cmd == "search" {
+					i++
+					if i >= len(args) {
+						fatal("search requires a query")
+					}
+					prompt = args[i]
+				}
+				continue
+			}
+			fatal("unexpected argument `%s`", args[i])
+		case "-m", "--model":
+			i++
+			if i >= len(args) {
+				fatal("--model requires a model key or id")
+			}
+			p, ok := engine.ParsePreset(app, args[i])
+			if !ok {
+				fatal("unknown model `%s` (check %s)", args[i], config.Path())
+			}
+			preset = p
+		case "--think":
+			i++
+			if i >= len(args) {
+				fatal("--think requires a value")
+			}
+			thinkOverride = args[i]
+		case "--temp":
+			i++
+			if i >= len(args) {
+				fatal("--temp requires a number")
+			}
+			v, err := strconv.ParseFloat(args[i], 64)
+			if err != nil || v < 0 || v > 2 {
+				fatal("invalid --temp `%s` (0.0..2.0)", args[i])
+			}
+			temperature = v
+		case "--system":
+			i++
+			if i >= len(args) {
+				fatal("--system requires text")
+			}
+			systemExtra = args[i]
+		case "-f", "--file":
+			i++
+			if i >= len(args) {
+				fatal("--file requires a path")
+			}
+			attachFile = args[i]
+		case "-r", "--resume":
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+				resumeName = args[i]
+			} else {
+				resumeName = "last"
+			}
+		case "--save":
+			i++
+			if i >= len(args) {
+				fatal("--save requires a session name")
+			}
+			saveName = args[i]
+		case "-p", "--prompt":
+			i++
+			if i >= len(args) {
+				fatal("-p requires a prompt string")
+			}
+			prompt = args[i]
+		case "--ops":
+			ops = true
+		case "--rag":
+			useRAG = true
+		case "--no-tools":
+			useTools = false
+		case "--show-think":
+			showThink = true
+		case "-y", "--yes":
+			autoYes = true
+		case "--max-tokens":
+			i++
+			if i >= len(args) {
+				fatal("--max-tokens requires a number")
+			}
+			if _, err := fmt.Sscanf(args[i], "%d", &maxTokens); err != nil {
+				fatal("invalid --max-tokens `%s`", args[i])
+			}
+		default:
+			if strings.HasPrefix(args[i], "-") {
+				fatal("unknown flag `%s` (try --help)", args[i])
+			}
+			if prompt == "" {
+				prompt = args[i]
+			} else {
+				prompt += " " + args[i]
+			}
+		}
+	}
+
+	switch cmd {
+	case "init":
+		cfgPath := config.Path()
+		if _, err := os.Stat(cfgPath); err == nil {
+			fmt.Printf("Config already exists at %s\n", cfgPath)
+			return
+		}
+		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+			fatal("%v", err)
+		}
+		blob, err := json.MarshalIndent(config.Default(), "", "  ")
+		if err != nil {
+			fatal("%v", err)
+		}
+		if err := os.WriteFile(cfgPath, blob, 0o644); err != nil {
+			fatal("%v", err)
+		}
+		fmt.Printf("Created %s\nEdit `blob_path`, `args`, `rag_paths`, and `ops_context` for your machine.\n", cfgPath)
+		return
+	case "start":
+		if _, err := engine.Start(app, preset, func(s string) { fmt.Fprintln(os.Stderr, s) }); err != nil {
+			fatal("%v", err)
+		}
+		return
+	case "stop":
+		if err := engine.Stop(app); err != nil {
+			fatal("%v", err)
+		}
+		fmt.Printf("Stopped llama-server | VRAM: %s\n", engine.VRAMUsage())
+		return
+	case "status":
+		ep, err := engine.Endpoint(app)
+		if err != nil {
+			fmt.Printf("engine:   error (%v)\nvram:     %s\n", err, engine.VRAMUsage())
+			return
+		}
+		state := "stopped"
+		if engine.IsHealthy(ep) {
+			state = "running"
+		}
+		model := engine.ActiveModel(app)
+		if model == "" {
+			model = "none"
+		}
+		fmt.Printf("engine:   %s\nmodel:    %s\nvram:     %s\nendpoint: %s/v1\nconfig:   %s\n", state, model, engine.VRAMUsage(), ep, config.Path())
+		return
+	case "sessions":
+		list, err := session.List()
+		if err != nil {
+			fatal("%v", err)
+		}
+		if len(list) == 0 {
+			fmt.Println("No saved sessions yet. Use `/save <name>` in the TUI or `--save <name>`.")
+			return
+		}
+		for _, s := range list {
+			fmt.Printf("%-18s | %-15s | %3d msgs | %s\n", s.Name, s.Model, len(s.Messages), s.UpdatedAt)
+		}
+		return
+	case "rag-stats":
+		p := rag.IndexPath()
+		fi, err := os.Stat(p)
+		if err != nil {
+			fatal("RAG index not found (run `juthi index`)")
+		}
+		idx, err := rag.Load()
+		if err != nil {
+			fatal("%v", err)
+		}
+		router := "none"
+		for _, ch := range idx.Chunks {
+			if strings.HasPrefix(ch.Source, "router:") {
+				parts := strings.SplitN(ch.Source, ":", 3)
+				if len(parts) >= 2 {
+					router = parts[1]
+				}
+				break
+			}
+		}
+		fmt.Printf("index:   %s (%.2f MB)\nfiles:   %d\nchunks:  %d\nterms:   %d\nrouter:  %s\n",
+			p, float64(fi.Size())/(1024*1024), idx.FileCount, len(idx.Chunks), len(idx.DF), router)
+		return
+	case "index":
+		useDefaults := len(extraPaths) == 0
+		paths := extraPaths
+		routerDir := ""
+		if useDefaults {
+			paths = rag.DefaultPaths(app)
+			routerDir = app.RouterBackupDir
+		}
+		t0 := time.Now()
+		idx, err := rag.Build(paths, routerDir)
+		if err != nil {
+			fatal("%v", err)
+		}
+		fmt.Printf("Indexed %d files -> %d chunks (%d terms) in %.2fs -> %s\n",
+			idx.FileCount, len(idx.Chunks), len(idx.DF), time.Since(t0).Seconds(), rag.IndexPath())
+		return
+	case "search":
+		idx, err := rag.Load()
+		if err != nil {
+			fatal("%v", err)
+		}
+		t0 := time.Now()
+		hits := idx.Search(prompt, 5)
+		fmt.Print(rag.FormatHits(hits))
+		fmt.Fprintf(os.Stderr, "[%d hits in %.2f ms across %d chunks]\n",
+			len(hits), float64(time.Since(t0).Microseconds())/1000.0, len(idx.Chunks))
+		return
+	}
+
+	pipedData := ""
+	if fi, err := os.Stdin.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) == 0 {
+		raw, err := io.ReadAll(io.LimitReader(os.Stdin, 24*1024))
+		if err == nil {
+			pipedData = strings.TrimSpace(string(raw))
+		}
+	}
+
+	fileBlock := ""
+	if attachFile != "" {
+		raw, err := os.ReadFile(attachFile)
+		if err != nil {
+			fatal("failed to read --file %s: %v", attachFile, err)
+		}
+		body := string(raw)
+		if len(body) > 12000 {
+			body = body[:12000] + "\n[truncated to 12 KB]"
+		}
+		fileBlock = fmt.Sprintf("<file path=\"%s\">\n%s\n</file>\n\n", attachFile, body)
+	}
+
+	think := preset.DefaultThink
+	if thinkOverride != "" {
+		think = tui.NormalizeThink(thinkOverride, preset)
+	}
+	ragIdx, _ := rag.Load()
+	if useRAG && ragIdx == nil {
+		fmt.Fprintln(os.Stderr, "[rag] index missing — run `juthi index` first")
+	}
+
+	ep, err := engine.Start(app, preset, func(s string) { fmt.Fprintln(os.Stderr, s) })
+	if err != nil {
+		fatal("%v", err)
+	}
+
+	cfg := tui.Config{
+		App:          app,
+		Preset:       preset,
+		Think:        think,
+		Ops:          ops,
+		RAG:          useRAG,
+		UseTools:     useTools,
+		ShowThinking: showThink,
+		AutoYes:      autoYes,
+		MaxTokens:    maxTokens,
+		Temperature:  temperature,
+		SystemExtra:  systemExtra,
+		ResumeName:   resumeName,
+		Endpoint:     ep,
+		RagIndex:     ragIdx,
+	}
+
+	if prompt != "" || pipedData != "" {
+		combined := fileBlock + prompt
+		if pipedData != "" {
+			if prompt != "" {
+				combined = fmt.Sprintf("%s<stdin>\n%s\n</stdin>\n\n%s", fileBlock, pipedData, prompt)
+			} else {
+				combined = fileBlock + pipedData
+			}
+		}
+		runOneShot(cfg, combined, saveName)
+		return
+	}
+
+	p := tea.NewProgram(tui.New(cfg), tea.WithAltScreen())
+	if _, err := p.Run(); err != nil {
+		fatal("tui error: %v", err)
+	}
+}
+
+func runOneShot(cfg tui.Config, prompt string, saveName string) {
+	msgs := []map[string]any{{"role": "system", "content": tui.BuildSystem(cfg)}}
+	userText := prompt
+	if cfg.RAG && cfg.RagIndex != nil {
+		hits := cfg.RagIndex.Search(prompt, 3)
+		if len(hits) > 0 {
+			var src []string
+			for _, h := range hits {
+				src = append(src, fmt.Sprintf("%s (L%d-%d)", h.Chunk.Source, h.Chunk.StartLine, h.Chunk.EndLine))
+			}
+			fmt.Fprintf(os.Stderr, "[rag] %s\n", strings.Join(src, " | "))
+			ctxText := rag.FormatHits(hits)
+			if len(ctxText) > 3600 {
+				ctxText = ctxText[:3600]
+			}
+			userText = fmt.Sprintf("<kb_context>\n%s\n</kb_context>\n\n%s", ctxText, prompt)
+		}
+	}
+	msgs = append(msgs, map[string]any{"role": "user", "content": userText})
+	schemas := tools.Schemas()
+	reader := bufio.NewReader(os.Stdin)
+
+	for step := 0; step < 12; step++ {
+		inThink := false
+		printed := false
+		res, err := client.StreamChat(
+			context.Background(),
+			cfg.Endpoint,
+			cfg.Preset.ID,
+			cfg.Preset.Harmony,
+			msgs,
+			schemas,
+			cfg.UseTools,
+			cfg.Think,
+			cfg.MaxTokens,
+			cfg.Temperature,
+			client.Callbacks{
+				OnReasoning: func(t string) {
+					if cfg.ShowThinking {
+						if !inThink {
+							fmt.Print("\x1b[2m[think] ")
+							inThink = true
+						}
+						fmt.Print(t)
+					}
+				},
+				OnContent: func(t string) {
+					if inThink {
+						fmt.Print("\x1b[0m\n")
+						inThink = false
+					}
+					fmt.Print(t)
+					printed = true
+				},
+			},
+		)
+		if inThink {
+			fmt.Print("\x1b[0m\n")
+		} else if printed {
+			fmt.Println()
+		}
+		if err != nil {
+			fatal("%v", err)
+		}
+		fmt.Fprintf(os.Stderr, "\x1b[2m[%.2fs | %.1f tok/s | in=%d out=%d]\x1b[0m\n",
+			res.Elapsed.Seconds(), res.TokPerSec, res.PromptTokens, res.OutputTokens)
+		if len(res.ToolCalls) == 0 {
+			msgs = append(msgs, map[string]any{"role": "assistant", "content": res.Content})
+			if saveName != "" {
+				if p, err := session.Save(saveName, cfg.Preset.ID, msgs); err == nil {
+					fmt.Fprintf(os.Stderr, "\x1b[2m[saved session -> %s]\x1b[0m\n", p)
+				}
+			}
+			return
+		}
+		for _, tc := range res.ToolCalls {
+			fmt.Fprintf(os.Stderr, "\x1b[36m→ %s(%s)\x1b[0m\n", tc.Name, tc.Arguments)
+			out := ""
+			if tc.Name == "bash" && !cfg.AutoYes {
+				var parsed struct {
+					Command string `json:"command"`
+				}
+				_ = json.Unmarshal([]byte(tc.Arguments), &parsed)
+				fmt.Fprintf(os.Stderr, "\x1b[33mrun bash: `%s`? [y/N] \x1b[0m", parsed.Command)
+				ans, _ := reader.ReadString('\n')
+				ans = strings.ToLower(strings.TrimSpace(ans))
+				if ans != "y" && ans != "yes" {
+					out = "cancelled by user"
+				} else {
+					out = tools.Execute(tc.Name, tc.Arguments, cfg.RagIndex)
+				}
+			} else {
+				out = tools.Execute(tc.Name, tc.Arguments, cfg.RagIndex)
+			}
+			if cfg.Preset.Harmony {
+				msgs = append(msgs, map[string]any{"role": "assistant", "content": res.Content})
+				msgs = append(msgs, map[string]any{
+					"role":    "user",
+					"content": fmt.Sprintf("<tool_result name=\"%s\">\n%s\n</tool_result>", tc.Name, out),
+				})
+			} else {
+				msgs = append(msgs, map[string]any{"role": "assistant", "content": res.Content})
+				msgs = append(msgs, map[string]any{"role": "tool", "tool_call_id": tc.ID, "content": out})
+			}
+		}
+	}
+}
+
+func fatal(format string, a ...any) {
+	fmt.Fprintf(os.Stderr, "\x1b[31merror:\x1b[0m "+format+"\n", a...)
+	os.Exit(1)
+}

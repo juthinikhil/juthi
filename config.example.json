@@ -1,0 +1,65 @@
+{
+  "app_name": "juthi",
+  "container": "ollama",
+  "port": 18080,
+  "ollama_url": "http://127.0.0.1:11434",
+  "backend_path": "/usr/lib/ollama/cuda_v12/libggml-cuda.so",
+  "ld_library_path": "/usr/lib/ollama/cuda_v12:/usr/lib/ollama:/usr/local/nvidia/lib:/usr/local/nvidia/lib64",
+  "llama_server_bin": "/usr/lib/ollama/llama-server",
+  "context_window": 16384,
+  "default_model": "20b",
+  "system_prompt": "You are juthi, a concise local coding and ops assistant. Be direct, minimal, and accurate. Use tools when inspecting or editing files. Prefer targeted edits over rewriting whole files.",
+  "ops_context": "Describe your server, OS, GPU, and services here (injected only when --ops or Ctrl+O is enabled).",
+  "rag_paths": [
+    "/path/to/docs",
+    "/path/to/projects"
+  ],
+  "include_top_sh": false,
+  "router_backup_dir": "",
+  "models": [
+    {
+      "key": "20b",
+      "id": "gpt-oss:20b",
+      "blob_path": "/root/.ollama/models/blobs/sha256-YOUR_GPT_OSS_BLOB",
+      "default_think": "low",
+      "harmony": true,
+      "args": [
+        "--n-cpu-moe", "23",
+        "-ngl", "99",
+        "-fit", "off",
+        "-c", "16384",
+        "-fa", "on",
+        "-ctk", "q8_0",
+        "-ctv", "q8_0",
+        "-lm", "none",
+        "-t", "4",
+        "-tb", "4",
+        "-b", "512",
+        "-ub", "512",
+        "--no-jinja",
+        "--chat-template", "gpt-oss"
+      ]
+    },
+    {
+      "key": "9b",
+      "id": "qwen3.5:9b-text",
+      "blob_path": "/root/.ollama/models/blobs/sha256-YOUR_QWEN_BLOB",
+      "default_think": "none",
+      "harmony": false,
+      "args": [
+        "-ngl", "15",
+        "-fit", "off",
+        "-c", "16384",
+        "-fa", "on",
+        "-ctk", "q8_0",
+        "-ctv", "q8_0",
+        "-lm", "none",
+        "-t", "4",
+        "-tb", "4",
+        "-b", "512",
+        "-ub", "512",
+        "--jinja"
+      ]
+    }
+  ]
+}
