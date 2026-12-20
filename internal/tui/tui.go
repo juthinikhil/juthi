@@ -518,11 +518,20 @@ func (m Model) handleSlash(line string) (Model, tea.Cmd) {
 		return m, tea.Quit
 	case "/help":
 		m.append(dimStyle.Render(
-			"Model:    /model 20b|9b  /think off|low|med|high  /temp <0..2>  /max-tokens <N>  /show-think\n" +
+			"Model:    /model <key>  /think off|low|med|high  /temp <0..2>  /max-tokens <N>  /show-think\n" +
 				"Context:  /rag  /ops  /tools  /add <file>  /cd <dir>  /compact  /clear  /panel\n" +
 				"Sessions: /save [name]  /load <name>  /sessions  /export <file.md>  /copy\n" +
-				"System:   /index  /search <q>  /yes  /status  /stop  /quit\n" +
+				"System:   /guide  /index  /search <q>  /yes  /status  /stop  /quit\n" +
 				"Keys:     Ctrl+B panel · Ctrl+R rag · Ctrl+O ops · Ctrl+T think · Ctrl+L clear · ↑/↓ hist"))
+	case "/guide":
+		m.append(dimStyle.Render(
+			"Low-VRAM Quick Guide:\n" +
+				"  1. Use Sparse MoE models (e.g. 20B total / 3-4B active) with --n-cpu-moe N\n" +
+				"  2. Strip unused mmproj vision projectors (~1 GB VRAM saved on 4 GB GPUs)\n" +
+				"  3. Match -t to PHYSICAL cores (hyperthreading hurts MoE matmul!)\n" +
+				"  4. Keep -fa on -ctk q8_0 -ctv q8_0; skip dynamic --moe-cache-mib on PCIe Gen3\n" +
+				"  5. Use BM25 RAG (0 VRAM, <1 ms) — run `juthi kb add <dir>` to grow your KB\n" +
+				"  6. Run `juthi guide` or read docs/LOW_VRAM_GUIDE.md for full benchmarks"))
 	case "/panel":
 		m.showSide = !m.showSide
 		m.relayout()

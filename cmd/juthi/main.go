@@ -19,27 +19,35 @@ import (
 	"juthi/internal/engine"
 	"juthi/internal/rag"
 	"juthi/internal/session"
+	"juthi/internal/setup"
 	"juthi/internal/tools"
 	"juthi/internal/tui"
 )
 
 func printHelp() {
-	fmt.Println(`juthi — Go + Bubble Tea AI CLI for local llama-server + BM25 RAG
+	fmt.Println(`juthi — Beginner-friendly Go + Bubble Tea AI CLI for big local models on low VRAM
 
-Usage:
-  juthi                         Open Bubble Tea TUI (starts engine if needed)
-  juthi init                    Create ~/.config/juthi/config.json template
-  juthi "your prompt"           One-shot query (also supports piped stdin!)
+Start Here (Rookies):
+  juthi setup                   Guided wizard (auto-detects GPU, models & KB folders)
+  juthi guide                   Plain-English low-VRAM architecture & tuning guide
+  juthi                         Open the GUI-style Bubble Tea TUI
+
+Knowledge Base (Zero-VRAM BM25 RAG):
+  juthi kb list                 List indexed knowledge-base folders
+  juthi kb add <folder>         Add a folder & re-index immediately (<0.5s)
+  juthi kb remove <folder>      Remove a folder & re-index
+  juthi index [paths...]        Rebuild BM25 index manually
+  juthi search "query"          Instant BM25 lookup (<1 ms, 0 VRAM)
+  juthi rag-stats               Show index size, chunks, terms, router backup
+
+Chat, Pipe & Sessions:
+  juthi "your prompt"           One-shot query (supports piped stdin!)
   cat err.log | juthi "fix?"    Pipe any log/file/diff into a prompt
   juthi -p "your prompt"        One-shot query
   juthi -r [name]               Resume last (or named) saved session in TUI
   juthi sessions                List saved sessions
-  juthi index [paths...]        Build BM25 RAG index (uses config.json paths)
-  juthi search "query"          Instant BM25 search (<1 ms, 0 VRAM)
-  juthi rag-stats               Show RAG index size, chunks, terms, backup
-  juthi start [model]           Start direct CUDA llama-server engine
-  juthi stop                    Stop llama-server & free VRAM
-  juthi status                  Show health, active model, VRAM, endpoint
+  juthi start [model] | stop | status
+  juthi init                    Create starter config.json without wizard
 
 Flags:
   -m, --model <key|id>          Model preset from config.json
@@ -85,7 +93,7 @@ func main() {
 		case "-h", "--help", "help":
 			printHelp()
 			return
-		case "init", "start", "stop", "status", "index", "search", "sessions", "rag-stats":
+		case "init", "setup", "guide", "kb", "start", "stop", "status", "index", "search", "sessions", "rag-stats":
 			if cmd == "" {
 				cmd = args[i]
 				if cmd == "start" && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
@@ -95,7 +103,7 @@ func main() {
 					}
 					preset = p
 					i++
-				} else if cmd == "index" {
+				} else if cmd == "index" || cmd == "kb" {
 					for i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 						i++
 						extraPaths = append(extraPaths, args[i])
@@ -198,6 +206,17 @@ func main() {
 	}
 
 	switch cmd {
+	case "setup":
+		if err := setup.RunWizard(app); err != nil {
+			fatal("%v", err)
+		}
+		return
+	case "guide":
+		setup.PrintGuide(app)
+		return
+	case "kb":
+		handleKB(app, extraPaths)
+		return
 	case "init":
 		cfgPath := config.Path()
 		if _, err := os.Stat(cfgPath); err == nil {
@@ -484,6 +503,92 @@ func runOneShot(cfg tui.Config, prompt string, saveName string) {
 				msgs = append(msgs, map[string]any{"role": "tool", "tool_call_id": tc.ID, "content": out})
 			}
 		}
+	}
+}
+
+func handleKB(app config.Config, args []string) {
+	sub := "list"
+	if len(args) > 0 {
+		sub = args[0]
+	}
+	abs := func(p string) string {
+		if strings.HasPrefix(p, "~") {
+			if home, err := os.UserHomeDir(); err == nil {
+				p = filepath.Join(home, strings.TrimPrefix(p, "~"))
+			}
+		}
+		if a, err := filepath.Abs(p); err == nil {
+			return a
+		}
+		return p
+	}
+	switch sub {
+	case "list", "ls":
+		fmt.Printf("Config: %s\n", config.Path())
+		if len(app.RagPaths) == 0 {
+			fmt.Println("No knowledge-base folders configured yet. Run: juthi kb add <folder>")
+			return
+		}
+		for _, p := range app.RagPaths {
+			fmt.Printf("  - %s\n", p)
+		}
+		if app.RouterBackupDir != "" {
+			fmt.Printf("  - %s (latest OpenWrt /etc/config/* only)\n", app.RouterBackupDir)
+		}
+	case "add":
+		if len(args) < 2 {
+			fatal("usage: juthi kb add <folder>")
+		}
+		target := abs(args[1])
+		if _, err := os.Stat(target); err != nil {
+			fatal("path not found: %s", target)
+		}
+		for _, existing := range app.RagPaths {
+			if abs(existing) == target {
+				fmt.Printf("Already in KB: %s\n", target)
+				return
+			}
+		}
+		app.RagPaths = append(app.RagPaths, target)
+		if err := config.Save(app); err != nil {
+			fatal("%v", err)
+		}
+		fmt.Printf("Added %s -> rebuilding RAG index...\n", target)
+		t0 := time.Now()
+		idx, err := rag.Build(rag.DefaultPaths(app), app.RouterBackupDir)
+		if err != nil {
+			fatal("%v", err)
+		}
+		fmt.Printf("Indexed %d files -> %d chunks in %.2fs\n", idx.FileCount, len(idx.Chunks), time.Since(t0).Seconds())
+	case "remove", "rm":
+		if len(args) < 2 {
+			fatal("usage: juthi kb remove <folder>")
+		}
+		target := abs(args[1])
+		var kept []string
+		removed := false
+		for _, existing := range app.RagPaths {
+			if abs(existing) == target {
+				removed = true
+				continue
+			}
+			kept = append(kept, existing)
+		}
+		if !removed {
+			fatal("not found in KB: %s", target)
+		}
+		app.RagPaths = kept
+		if err := config.Save(app); err != nil {
+			fatal("%v", err)
+		}
+		fmt.Printf("Removed %s -> rebuilding RAG index...\n", target)
+		idx, err := rag.Build(rag.DefaultPaths(app), app.RouterBackupDir)
+		if err != nil {
+			fatal("%v", err)
+		}
+		fmt.Printf("Indexed %d files -> %d chunks\n", idx.FileCount, len(idx.Chunks))
+	default:
+		fatal("usage: juthi kb [list|add <folder>|remove <folder>]")
 	}
 }
 

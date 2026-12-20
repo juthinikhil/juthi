@@ -116,3 +116,15 @@ func Load() Config {
 	}
 	return cfg
 }
+
+func Save(cfg Config) error {
+	p := Path()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	blob, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(p, blob, 0o644)
+}

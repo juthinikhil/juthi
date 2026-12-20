@@ -1,51 +1,68 @@
 # juthi
 
-A fast, self-contained **Go + Bubble Tea** AI CLI and dashboard TUI for driving **local `llama-server` models directly on low-VRAM GPUs** (no Ollama wrapper overhead), with built-in **zero-VRAM BM25 RAG**, tool calling, session persistence, and piped `stdin` support.
+> **Run 9B–20B+ local AI models smoothly on low-VRAM PCs (4–8 GB GPU)** — with a rookie-friendly setup wizard, a zero-VRAM BM25 knowledge base (RAG), a sleek GUI-style **Go + Bubble Tea** TUI, and full manual tweakability when you're ready.
 
-## Highlights
-- **Direct CUDA `llama-server` launcher:** Reuses existing Ollama model blobs inside your container, unloads competing Ollama models automatically, and applies exact per-model GPU/MoE flags from `config.json`.
-- **GUI-style Bubble Tea TUI:** Rounded chat pane, styled message cards, top status pills (`RAG` / `OPS` / `TOOLS` / `AUTO-Y`), inline `y/n` bash confirmation bar, and a toggleable live dashboard sidebar with **VRAM & context bars** (auto-hides on narrow terminals `< 96` cols).
-- **Zero-VRAM pure-Go BM25 RAG:** Indexes docs, code, configs, and (optionally) non-secret OpenWrt `/etc/config/*` backups in `< 0.3s` with `< 1 ms` queries. Automatically skips `.env`, SSH/TLS keys, `shadow`, `node_modules`, build dirs, and redacts password/secret/psk values.
-- **Harmony & Jinja streaming:** Native SSE streaming with a built-in `gpt-oss` Harmony parser (`analysis` reasoning hidden or dimmed, `final` streamed live, native tool-call extraction) alongside standard Jinja tool-calling models.
-- **Unix-friendly one-shot & sessions:** Pipe logs/diffs straight in (`cat err.log | juthi "fix?"`), attach files (`-f`), save/resume sessions (`-r`), and export Markdown.
+## Why `juthi`?
+Most beginners hit the same wall with local AI: *"I only have a 4 GB GPU — big models are painfully slow or won't fit."*
 
-## Requirements
-- Go `1.22+` (built with `go1.27.5`)
-- Docker container running `ollama` (with `llama-server` and your GGUF blobs)
-- Optional: `nvidia-smi` for live VRAM display
+`juthi` solves that **and teaches you how it works**:
+- **Auto-detects your hardware & models** (`juthi setup`) and picks proven `llama-server` flags — explaining *why* in plain English.
+- **Bypasses Ollama runtime overhead** while reusing your existing Ollama model blobs (**zero extra disk space**, no auto-eviction, no wasted 1 GB VRAM safety margin).
+- **Real measured win:** **+16.2% faster generation** on `gpt-oss:20b` (20.9B MoE) on a 4 GB laptop GPU (`9.96 → 11.57 tok/s`), **~20× smaller prompt prefix** (`65–120` vs `1,600–2,100` tokens), and **<1 ms** knowledge-base search.
+- **Zero-VRAM BM25 RAG** (`juthi kb add <folder>`): add docs, notes, code, or OpenWrt `/etc/config/*` router backups without wasting a single MB of VRAM on embeddings.
+- **GUI-style Bubble Tea TUI:** rounded chat cards, live **VRAM & context bars**, toggleable sidebar, status pills (`RAG` / `OPS` / `TOOLS`), inline `y/n` bash confirmation, and one-key hotkeys.
 
-## Install
+---
+
+## 3-Step Quick Start (Rookies Start Here!)
+
 ```bash
-git clone <your-repo-url> juthi
+git clone https://github.com/juthinikhil/juthi.git
 cd juthi
 go build -ldflags="-s -w" -o ~/.local/bin/juthi ./cmd/juthi
+juthi setup      # auto-detects GPU, RAM, CPU cores, Ollama models & KB folders
+juthi            # launch the GUI-style TUI!
 ```
 
-## Configure
-Generate a starter config:
+Want to understand **why** big models work on low VRAM (and how to tweak your own flags)?
 ```bash
-juthi init
+juthi guide
 ```
-This creates `~/.config/juthi/config.json` (see [`config.example.json`](config.example.json) for a multi-model example). Customize:
-- `container`, `port`, `ollama_url`, `backend_path`, `ld_library_path`, `llama_server_bin`
-- `models`: add any model preset with its `key`, `id`, `blob_path`, `default_think`, `harmony`, and exact `llama-server` `args`
-- `rag_paths`, `include_top_sh`, and optional `router_backup_dir` (indexes only `/etc/config/*` from the newest `openwrt-backup-*.tar.gz`)
-- `system_prompt` and optional `ops_context` (injected only with `--ops` or `Ctrl+O`)
+Or read the full deep dive: **[docs/LOW_VRAM_GUIDE.md](docs/LOW_VRAM_GUIDE.md)** (includes real benchmarks showing what helped *and* what hurt!).
 
-## Usage
+---
+
+## Requirements
+- Go `1.22+`
+- Docker container running `ollama` (with `llama-server` and your downloaded GGUF models)
+- Optional: NVIDIA GPU + `nvidia-smi` (CPU-only mode works too!)
+
+---
+
+## Knowledge Base (RAG) in 10 Seconds
+No JSON editing required:
 ```bash
-juthi                         # launch GUI-style Bubble Tea TUI
+juthi kb list                  # see indexed folders
+juthi kb add ~/notes           # add docs/code & re-index in <0.5s
+juthi kb remove ~/notes        # remove a folder
+juthi search "docker caddy"    # instant BM25 lookup (<1 ms, 0 VRAM)
+juthi rag-stats                # index size, files, chunks, terms
+juthi --rag --ops              # chat with your KB + ops context enabled
+```
+The indexer automatically skips secrets (`.env`, SSH/TLS keys, `shadow`, `dropbear`, `node_modules`, build dirs) and redacts `password` / `secret` / `psk` / `token` values.
+
+---
+
+## Everyday CLI Usage
+```bash
+juthi                         # open GUI-style Bubble Tea TUI
 juthi "your question"         # one-shot query
 cat error.log | juthi "why?"  # pipe stdin directly into a prompt
 juthi -f main.go "review"     # attach a file
-juthi --rag --ops             # TUI with BM25 RAG + ops_context enabled
 juthi --temp 0.1 --max-tokens 1024 "..."
 juthi --save debug "..."      # save turn as a session
 juthi -r [name]               # resume last (or named) session
 juthi sessions                # list saved sessions
-juthi index [paths...]        # build BM25 RAG index
-juthi search "query"          # instant BM25 search (<1 ms)
-juthi rag-stats               # index size, files, chunks, terms
 juthi start [model] | stop | status
 ```
 
@@ -53,12 +70,12 @@ juthi start [model] | stop | status
 | Key | Action |
 |---|---|
 | `Enter` / `Alt+Enter` | Send / newline |
-| `Ctrl+B` | Toggle live dashboard sidebar |
+| `Ctrl+B` | Toggle live dashboard sidebar (VRAM & CTX bars) |
 | `Ctrl+R` | Toggle BM25 RAG auto-inject |
 | `Ctrl+O` | Toggle `ops_context` |
 | `Ctrl+T` | Cycle reasoning effort (`low` → `medium` → `high`) |
 | `Ctrl+L` | Clear context |
-| `↑` / `↓` | Input history |
+| `↑` / `↓` | Prompt history |
 | `PgUp` / `PgDn` | Scroll chat |
 | `Ctrl+C` | Cancel active stream (or quit when idle) |
 
@@ -66,18 +83,25 @@ juthi start [model] | stop | status
 - **Model:** `/model <key>`, `/think off|low|med|high`, `/temp <0..2>`, `/max-tokens <N>`, `/show-think`
 - **Context:** `/rag`, `/ops`, `/tools`, `/add <file>`, `/cd <dir>`, `/compact`, `/clear`, `/panel`
 - **Sessions:** `/save [name]`, `/load <name>`, `/sessions`, `/export <file.md>`, `/copy`
-- **System:** `/index`, `/search <q>`, `/yes`, `/status`, `/stop`, `/help`, `/quit`
+- **System:** `/guide`, `/index`, `/search <q>`, `/yes`, `/status`, `/stop`, `/help`, `/quit`
+
+---
+
+## Power-User Tweaking
+Everything lives in `~/.config/juthi/config.json` (see [`config.example.json`](config.example.json)). Add custom models, tune `--n-cpu-moe` / `-ngl` / `-t` / `-ctk` / `-c`, point `router_backup_dir` at OpenWrt backups, or customize `system_prompt` and `ops_context`.
 
 ## Project Layout
 ```
-cmd/juthi/main.go        # CLI flags, subcommands, stdin pipe, one-shot runner
-internal/config/         # ~/.config/juthi/config.json loader & defaults
+cmd/juthi/main.go        # CLI flags, subcommands, kb manager, stdin pipe
+internal/config/         # ~/.config/juthi/config.json loader & saver
+internal/setup/          # Guided setup wizard, hardware detection & guide
 internal/engine/         # Direct llama-server lifecycle & VRAM reporting
 internal/client/         # SSE streaming client & Harmony stream parser
 internal/tools/          # read_file, write_file, edit_file, bash, search_kb
 internal/rag/            # Pure-Go BM25 indexer, secret redaction & search
 internal/session/        # JSON session save/load & Markdown export
 internal/tui/            # Bubble Tea + Lipgloss dashboard TUI
+docs/LOW_VRAM_GUIDE.md   # Architecture deep dive + real benchmarks
 ```
 
 ## License
