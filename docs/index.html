@@ -1,0 +1,528 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>juthi — Interactive Local AI CLI Demo (Low-VRAM 9B–20B+)</title>
+<meta name="description" content="Try juthi in your browser: Go + Bubble Tea AI CLI for running 9B–20B+ local models on 4–8 GB VRAM with zero-VRAM BM25 RAG." />
+<style>
+  :root {
+    --bg: #070b16;
+    --panel: #0b1120;
+    --title: #0f172a;
+    --pill: #1e293b;
+    --border: #334155;
+    --text: #e2e8f0;
+    --muted: #64748b;
+    --accent: #5ce1e6;
+    --green: #4ade80;
+    --blue: #38bdf8;
+    --amber: #fbbf24;
+    --red: #f87171;
+    --mono: ui-monospace, SFMono-Regular, "DejaVu Sans Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: radial-gradient(circle at 20% 0%, #10203a 0%, var(--bg) 52%);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    line-height: 1.6;
+    min-height: 100vh;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 28px 18px 64px; }
+  header.hero { text-align: center; margin-bottom: 26px; }
+  .brand-row { display: inline-flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .badge {
+    font-family: var(--mono); font-weight: 800; font-size: 14px;
+    background: var(--accent); color: #06131a; padding: 3px 12px; border-radius: 6px;
+  }
+  .sub-badge {
+    font-family: var(--mono); font-size: 12px;
+    background: var(--pill); color: var(--green); border: 1px solid #2b3f57;
+    padding: 3px 10px; border-radius: 999px;
+  }
+  h1 { font-size: clamp(26px, 4vw, 40px); letter-spacing: -0.02em; margin-bottom: 8px; }
+  .lead { color: #94a3b8; max-width: 720px; margin: 0 auto 18px; font-size: 16px; }
+  .cta-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    text-decoration: none; font-size: 14px; font-weight: 600;
+    padding: 9px 16px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--pill); color: var(--text); transition: .15s ease;
+  }
+  .btn:hover { border-color: var(--accent); transform: translateY(-1px); }
+  .btn.primary { background: var(--accent); color: #06131a; border-color: var(--accent); }
+
+  /* Quick demo chips */
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin: 22px 0 12px; }
+  .chip {
+    font-family: var(--mono); font-size: 12px; cursor: pointer;
+    background: #121d33; color: #cbd5e1; border: 1px solid #283a55;
+    padding: 5px 11px; border-radius: 999px; transition: .15s;
+  }
+  .chip:hover { border-color: var(--accent); color: var(--accent); }
+
+  /* Terminal Window */
+  .term-win {
+    background: var(--panel); border: 1.5px solid var(--border); border-radius: 12px;
+    overflow: hidden; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    font-family: var(--mono); font-size: 13px;
+  }
+  .term-bar {
+    background: var(--title); border-bottom: 1px solid var(--border);
+    height: 36px; display: flex; align-items: center; padding: 0 14px; position: relative;
+  }
+  .dots { display: flex; gap: 7px; }
+  .dot { width: 11px; height: 11px; border-radius: 50%; }
+  .dot.r { background: #ff5f56; } .dot.y { background: #ffbd2e; } .dot.g { background: #27c93f; }
+  .term-title {
+    position: absolute; left: 50%; transform: translateX(-50%);
+    color: #94a3b8; font-size: 12px; font-weight: 600; white-space: nowrap;
+  }
+  .sim-note { margin-left: auto; font-size: 11px; color: var(--amber); }
+
+  .tui-wrap { padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+  .pill-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .tpill {
+    padding: 2px 9px; border-radius: 4px; font-size: 12px;
+    background: var(--pill); color: var(--text); cursor: pointer; user-select: none;
+    border: 1px solid transparent;
+  }
+  .tpill:hover { border-color: var(--blue); }
+  .tpill.brand { background: var(--accent); color: #06131a; font-weight: 800; cursor: default; }
+  .tpill.on { background: var(--green); color: #052e16; font-weight: 700; }
+  .tpill.warn { background: var(--amber); color: #1f1300; font-weight: 700; }
+
+  .tui-body { display: grid; grid-template-columns: 1fr 250px; gap: 10px; }
+  .tui-body.no-side { grid-template-columns: 1fr; }
+  .tui-body.no-side .sidebar { display: none; }
+  @media (max-width: 820px) {
+    .tui-body { grid-template-columns: 1fr; }
+    .sidebar { display: none !important; }
+    .sim-note { display: none; }
+  }
+
+  .chat-pane {
+    border: 1px solid var(--border); border-radius: 8px; padding: 12px;
+    height: 360px; overflow-y: auto; background: #090f1d;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .msg-dim { color: var(--muted); white-space: pre-wrap; font-size: 12px; }
+  .msg-tool { color: var(--blue); font-size: 12px; white-space: pre-wrap; }
+  .msg-err { color: var(--red); font-weight: 700; font-size: 12px; }
+  .card { border-left: 2px solid var(--accent); padding: 2px 0 2px 10px; white-space: pre-wrap; }
+  .card.you { border-left-color: var(--green); }
+  .card .lbl { font-weight: 700; display: block; margin-bottom: 2px; }
+  .card.you .lbl { color: var(--green); }
+  .card.bot .lbl { color: var(--accent); }
+
+  .sidebar {
+    border: 1px solid var(--border); border-radius: 8px; padding: 12px;
+    height: 360px; background: #090f1d; font-size: 12px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .s-title { color: var(--accent); font-weight: 700; letter-spacing: 0.04em; margin-bottom: 2px; }
+  .s-row { display: flex; justify-content: space-between; gap: 6px; }
+  .s-k { color: var(--muted); }
+  .s-v { color: var(--text); font-weight: 700; }
+  .bar-bg { height: 9px; background: #1e293b; border-radius: 3px; overflow: hidden; margin: 3px 0 6px; }
+  .bar-fill { height: 100%; border-radius: 3px; transition: width .3s ease; }
+  .bar-fill.vram { background: var(--accent); }
+  .bar-fill.ctx { background: var(--green); }
+  .s-hot { color: var(--muted); font-size: 11px; line-height: 1.5; }
+
+  .composer {
+    border: 1.5px solid var(--blue); border-radius: 8px; padding: 8px 12px;
+    display: flex; align-items: center; gap: 8px; background: #090f1d;
+  }
+  .composer input {
+    flex: 1; background: transparent; border: none; outline: none;
+    color: var(--text); font-family: var(--mono); font-size: 13px;
+  }
+  .composer input::placeholder { color: #475569; }
+  .composer button {
+    font-family: var(--mono); font-size: 12px; font-weight: 700; cursor: pointer;
+    background: var(--blue); color: #06131a; border: none; border-radius: 5px; padding: 4px 10px;
+  }
+  .footer-bar {
+    background: var(--title); color: var(--muted); font-size: 11px;
+    padding: 5px 10px; border-radius: 5px;
+  }
+
+  /* Sections */
+  section { margin-top: 42px; }
+  h2 { font-size: 22px; margin-bottom: 12px; color: #f8fafc; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+  .bench-card, .info-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 18px;
+  }
+  .bench-row { margin-bottom: 10px; }
+  .bench-label { display: flex; justify-content: space-between; font-size: 13px; font-family: var(--mono); margin-bottom: 3px; }
+  .bench-track { background: #1e293b; height: 12px; border-radius: 4px; overflow: hidden; }
+  .bench-bar { height: 100%; border-radius: 4px; }
+  .shot-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+  .shot-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .shot-card img { width: 100%; display: block; }
+  .shot-cap { padding: 10px 14px; font-size: 13px; color: #94a3b8; border-top: 1px solid #1e293b; }
+  .code-box {
+    background: #090f1d; border: 1px solid var(--border); border-radius: 8px;
+    padding: 14px 16px; font-family: var(--mono); font-size: 13px; overflow-x: auto; color: #bae6fd;
+  }
+  .site-foot { text-align: center; margin-top: 52px; color: var(--muted); font-size: 13px; }
+  .site-foot a { color: var(--accent); text-decoration: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="hero">
+    <div class="brand-row">
+      <span class="badge">juthi</span>
+      <span class="sub-badge">Go + Bubble Tea · 0-VRAM BM25 RAG</span>
+    </div>
+    <h1>Run 9B–20B+ Local AI on 4 GB VRAM</h1>
+    <p class="lead">
+      Try the interactive browser preview of <strong>juthi</strong> below before installing anything —
+      direct CUDA <code>llama-server</code> orchestration, guided setup wizard, zero-VRAM RAG knowledge base,
+      and a complete dummy-friendly A-to-Z local AI guide.
+    </p>
+    <div class="cta-row">
+      <a class="btn primary" href="https://github.com/juthinikhil/juthi">★ View on GitHub</a>
+      <a class="btn" href="https://github.com/juthinikhil/juthi/blob/main/docs/A_TO_Z_LOCAL_AI_GUIDE.md">📖 A-to-Z Beginner Guide</a>
+      <a class="btn" href="https://github.com/juthinikhil/juthi/blob/main/docs/LOW_VRAM_GUIDE.md">⚡ Benchmarks &amp; Tuning</a>
+    </div>
+  </header>
+
+  <div class="chips" id="chips">
+    <button class="chip" data-cmd="Explain how MoE fits a 20B model on 4 GB VRAM">Ask: How does 20B fit on 4 GB?</button>
+    <button class="chip" data-cmd="/setup">/setup wizard</button>
+    <button class="chip" data-cmd="/search docker caddy">/search docker caddy</button>
+    <button class="chip" data-cmd="/model 9b">/model 9b</button>
+    <button class="chip" data-cmd="/model 20b">/model 20b</button>
+    <button class="chip" data-cmd="/guide">/guide</button>
+    <button class="chip" data-cmd="/help">/help</button>
+  </div>
+
+  <div class="term-win">
+    <div class="term-bar">
+      <div class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
+      <div class="term-title" id="win-title">juthi — gpt-oss:20b · Interactive Preview</div>
+      <div class="sim-note">● browser demo (simulated)</div>
+    </div>
+    <div class="tui-wrap">
+      <div class="pill-bar">
+        <span class="tpill brand">juthi</span>
+        <span class="tpill" id="p-model" title="Click to switch 20b/9b">gpt-oss:20b</span>
+        <span class="tpill" id="p-think" title="Click to cycle think level">think:low</span>
+        <span class="tpill" id="p-rag" title="Click to toggle RAG">RAG</span>
+        <span class="tpill" id="p-ops" title="Click to toggle OPS">OPS</span>
+        <span class="tpill on" id="p-tools" title="Click to toggle TOOLS">TOOLS</span>
+      </div>
+
+      <div class="tui-body" id="tui-body">
+        <div class="chat-pane" id="chat"></div>
+        <aside class="sidebar">
+          <div>
+            <div class="s-title">ENGINE</div>
+            <div class="s-row"><span class="s-k">Model</span><span class="s-v" id="s-model">gpt-oss:20b</span></div>
+            <div class="s-row"><span class="s-k">Speed</span><span class="s-v" id="s-speed">—</span></div>
+            <div class="s-row"><span class="s-k">Think</span><span class="s-v" id="s-think">low</span></div>
+            <div class="s-row"><span class="s-k">Temp</span><span class="s-v">0.30</span></div>
+          </div>
+          <div>
+            <div class="s-title">MEMORY</div>
+            <div class="s-row"><span class="s-k">VRAM</span><span class="s-v" id="s-vram">3303/4096M</span></div>
+            <div class="bar-bg"><div class="bar-fill vram" id="b-vram" style="width:80%"></div></div>
+            <div class="s-row"><span class="s-k">CTX</span><span class="s-v" id="s-ctx">0/16k</span></div>
+            <div class="bar-bg"><div class="bar-fill ctx" id="b-ctx" style="width:0%"></div></div>
+          </div>
+          <div>
+            <div class="s-title">WORKSPACE</div>
+            <div class="s-row"><span class="s-k">Dir</span><span class="s-v">juthi-demo</span></div>
+            <div class="s-row"><span class="s-k">RAG</span><span class="s-v">2990 chunks</span></div>
+            <div class="s-row"><span class="s-k">Sess</span><span class="s-v" id="s-sess">unsaved</span></div>
+          </div>
+          <div>
+            <div class="s-title">HOTKEYS</div>
+            <div class="s-hot">^B panel &nbsp;&nbsp; ^R rag<br>^O ops &nbsp;&nbsp;&nbsp;&nbsp; ^T think<br>^L clear &nbsp;&nbsp; /help list</div>
+          </div>
+        </aside>
+      </div>
+
+      <form class="composer" id="form">
+        <input id="inp" type="text" placeholder="Type a prompt or command (/help, /guide, /search caddy, /model 9b)..." autocomplete="off" />
+        <button type="submit">Send ↵</button>
+      </form>
+      <div class="footer-bar">Click pills or try chips above · Enter send · /rag · /ops · /model 9b · /search &lt;q&gt; · /setup · /guide · /panel · /clear</div>
+    </div>
+  </div>
+
+  <section>
+    <h2>Quick Install (3 Commands)</h2>
+    <pre class="code-box">git clone https://github.com/juthinikhil/juthi.git && cd juthi
+go build -ldflags="-s -w" -o ~/.local/bin/juthi ./cmd/juthi
+juthi setup && juthi</pre>
+  </section>
+
+  <section>
+    <h2>Real Measured Benchmarks (gpt-oss:20b · 4 GB Pascal GPU)</h2>
+    <div class="bench-card">
+      <div class="bench-row">
+        <div class="bench-label"><span>--n-cpu-moe 23 -t 4 (q8_0 KV) — juthi winner</span><span style="color:#4ade80">11.57 tok/s (+16.2%)</span></div>
+        <div class="bench-track"><div class="bench-bar" style="width:100%;background:#4ade80"></div></div>
+      </div>
+      <div class="bench-row">
+        <div class="bench-label"><span>--cpu-moe -t 6 (q8_0 KV)</span><span>11.40 tok/s (+14.5%)</span></div>
+        <div class="bench-track"><div class="bench-bar" style="width:98.5%;background:#5ce1e6"></div></div>
+      </div>
+      <div class="bench-row">
+        <div class="bench-label"><span>--cpu-moe -t 4 (q8_0 KV)</span><span>11.32 tok/s (+13.7%)</span></div>
+        <div class="bench-track"><div class="bench-bar" style="width:97.8%;background:#38bdf8"></div></div>
+      </div>
+      <div class="bench-row">
+        <div class="bench-label"><span>Ollama auto-fit baseline (q8_0 KV, -t 4)</span><span>9.96 tok/s</span></div>
+        <div class="bench-track"><div class="bench-bar" style="width:86%;background:#64748b"></div></div>
+      </div>
+      <div class="bench-row">
+        <div class="bench-label"><span>--cpu-moe -t 8 (hyperthreading contention!)</span><span style="color:#f87171">7.32 tok/s (-26.5%)</span></div>
+        <div class="bench-track"><div class="bench-bar" style="width:63.2%;background:#f87171"></div></div>
+      </div>
+      <div class="bench-row" style="margin-bottom:0">
+        <div class="bench-label"><span>--moe-cache-mib 600 (PCIe Gen3 thrash!)</span><span style="color:#f87171">7.02 tok/s (-29.5%)</span></div>
+        <div class="bench-track"><div class="bench-bar" style="width:60.6%;background:#ef4444"></div></div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Real Terminal Screenshots</h2>
+    <div class="shot-grid">
+      <div class="shot-card">
+        <img src="screenshots/tui-dashboard.png" alt="juthi Bubble Tea TUI dashboard" />
+        <div class="shot-cap">Live 120×32 Bubble Tea dashboard running <code>gpt-oss:20b</code> at 11.3 tok/s in 3.3 GB VRAM.</div>
+      </div>
+      <div class="shot-card">
+        <img src="screenshots/setup.png" alt="juthi guided setup wizard" />
+        <div class="shot-cap"><code>juthi setup</code> auto-detects GPU VRAM, physical CPU cores, Ollama blobs, and recommends flags.</div>
+      </div>
+      <div class="shot-card">
+        <img src="screenshots/guide.png" alt="juthi low-VRAM guide" />
+        <div class="shot-cap"><code>juthi guide</code> teaches low-VRAM high-billion-model design right in the terminal.</div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="site-foot">
+    MIT Licensed · Built by <a href="https://github.com/juthinikhil">juthinikhil</a> ·
+    <a href="https://github.com/juthinikhil/juthi/blob/main/docs/A_TO_Z_LOCAL_AI_GUIDE.md">A-to-Z Local AI Guide</a> ·
+    <a href="https://github.com/juthinikhil/juthi">Source on GitHub</a>
+  </footer>
+</div>
+
+<script>
+const state = {
+  model: "gpt-oss:20b",
+  speed: 11.3,
+  vramUsed: 3303,
+  think: "low",
+  rag: false,
+  ops: false,
+  tools: true,
+  side: true,
+  ctx: 0,
+  busy: false,
+};
+
+const chat = document.getElementById("chat");
+const inp = document.getElementById("inp");
+const form = document.getElementById("form");
+
+function syncUI() {
+  document.getElementById("p-model").textContent = state.model;
+  document.getElementById("s-model").textContent = state.model;
+  document.getElementById("win-title").textContent = `juthi — ${state.model} · Interactive Preview`;
+  document.getElementById("p-think").textContent = `think:${state.think}`;
+  document.getElementById("s-think").textContent = state.think;
+  document.getElementById("p-rag").classList.toggle("on", state.rag);
+  document.getElementById("p-ops").classList.toggle("on", state.ops);
+  document.getElementById("p-tools").classList.toggle("on", state.tools);
+  document.getElementById("s-vram").textContent = `${state.vramUsed}/4096M`;
+  document.getElementById("b-vram").style.width = `${Math.round((state.vramUsed / 4096) * 100)}%`;
+  document.getElementById("s-ctx").textContent = `${state.ctx}/16k`;
+  document.getElementById("b-ctx").style.width = `${Math.min(100, Math.round((state.ctx / 16384) * 100))}%`;
+  document.getElementById("tui-body").classList.toggle("no-side", !state.side);
+}
+
+function addLine(cls, text) {
+  const d = document.createElement("div");
+  d.className = cls;
+  d.textContent = text;
+  chat.appendChild(d);
+  chat.scrollTop = chat.scrollHeight;
+  return d;
+}
+
+function addCard(who, text) {
+  const c = document.createElement("div");
+  c.className = `card ${who === "you" ? "you" : "bot"}`;
+  const lbl = document.createElement("span");
+  lbl.className = "lbl";
+  lbl.textContent = who;
+  const body = document.createElement("span");
+  body.textContent = text;
+  c.appendChild(lbl);
+  c.appendChild(body);
+  chat.appendChild(c);
+  chat.scrollTop = chat.scrollHeight;
+  return body;
+}
+
+function streamReply(text, promptTok, rate) {
+  state.busy = true;
+  const body = addCard("juthi", "");
+  const words = text.split(" ");
+  let i = 0;
+  const stepMs = Math.max(25, Math.round(1000 / Math.max(8, rate * 1.4)));
+  const timer = setInterval(() => {
+    if (i < words.length) {
+      body.textContent += (i === 0 ? "" : " ") + words[i] + "▍";
+      if (i > 0) body.textContent = body.textContent.replace("▍ ", " ");
+      chat.scrollTop = chat.scrollHeight;
+      i++;
+    } else {
+      clearInterval(timer);
+      body.textContent = text;
+      const outTok = Math.max(12, Math.round(text.length / 4));
+      state.ctx = promptTok;
+      document.getElementById("s-speed").textContent = `${rate.toFixed(1)} tok/s`;
+      addLine("msg-dim", `[${(outTok / rate + 0.9).toFixed(2)}s | ${rate.toFixed(1)} tok/s | in=${promptTok} out=${outTok}]`);
+      state.busy = false;
+      syncUI();
+    }
+  }, stepMs);
+}
+
+function handleCommand(raw) {
+  const t = raw.trim();
+  if (!t || state.busy) return;
+  const parts = t.split(/\s+/);
+  const cmd = parts[0].toLowerCase();
+
+  if (cmd === "/clear") { chat.innerHTML = ""; state.ctx = 0; addLine("msg-dim", "context cleared"); syncUI(); return; }
+  if (cmd === "/panel") { state.side = !state.side; syncUI(); return; }
+  if (cmd === "/rag") { state.rag = !state.rag; addLine("msg-dim", `rag auto-inject: ${state.rag}`); syncUI(); return; }
+  if (cmd === "/ops") { state.ops = !state.ops; addLine("msg-dim", `ops context: ${state.ops}`); syncUI(); return; }
+  if (cmd === "/tools") { state.tools = !state.tools; addLine("msg-dim", `tools: ${state.tools}`); syncUI(); return; }
+  if (cmd === "/think") {
+    const lv = (parts[1] || "").toLowerCase();
+    state.think = ["low", "medium", "high", "none"].includes(lv) ? lv : (state.think === "low" ? "medium" : state.think === "medium" ? "high" : "low");
+    addLine("msg-dim", `think: ${state.think}`);
+    syncUI();
+    return;
+  }
+  if (cmd === "/model") {
+    const m = (parts[1] || "").toLowerCase();
+    if (m.includes("9b")) {
+      state.model = "qwen3.5:9b-text"; state.vramUsed = 2922; state.speed = 5.5; state.think = "none";
+      addLine("msg-dim", "Switched to qwen3.5:9b-text (15/33 GPU layers, no vision projector)");
+    } else {
+      state.model = "gpt-oss:20b"; state.vramUsed = 3303; state.speed = 11.3; state.think = "low";
+      addLine("msg-dim", "Switched to gpt-oss:20b (--n-cpu-moe 23, full q8_0 KV)");
+    }
+    syncUI();
+    return;
+  }
+  if (cmd === "/help") {
+    addLine("msg-dim",
+      "Model:    /model 20b|9b   /think low|medium|high|none\n" +
+      "Context:  /rag   /ops   /tools   /panel   /clear\n" +
+      "Tools:    /search <query>   /setup   /guide   /status\n" +
+      "Or just type a question (try: How does MoE fit a 20B model on 4 GB VRAM?)");
+    return;
+  }
+  if (cmd === "/status") {
+    addLine("msg-dim", `model=${state.model} | vram=${state.vramUsed}/4096M | think=${state.think} | rag_chunks=2990 | endpoint=http://127.0.0.1:18080/v1`);
+    return;
+  }
+  if (cmd === "/setup") {
+    addLine("msg-dim",
+      "=== juthi Guided Setup (preview) ===\n" +
+      "Detected: 4 GB GPU | 22 GiB RAM | 8 CPU threads (~4 physical)\n" +
+      "Found 3 installed Ollama model(s):\n" +
+      "  1) gpt-oss:20b (12.8 GB) -> --n-cpu-moe 23 -t 4 (recommended!)\n" +
+      "  2) qwen3.5:9b (5.2 GB)   -> skip vision projector, ~15 GPU layers\n" +
+      "  3) qwen3.5:4b (2.5 GB)   -> fits completely in VRAM");
+    return;
+  }
+  if (cmd === "/guide") {
+    addLine("msg-dim",
+      "Low-VRAM Quick Guide:\n" +
+      "  1. Prefer Sparse MoE models (20B total, ~3-4B active per token)\n" +
+      "  2. Strip unused mmproj vision projectors (~1 GB VRAM saved)\n" +
+      "  3. Match -t to PHYSICAL cores (4 beats 8 by +37%!)\n" +
+      "  4. Keep -fa on -ctk q8_0 -ctv q8_0; skip PCIe MoE thrash cache\n" +
+      "  5. Use zero-VRAM BM25 RAG (juthi kb add <folder>)");
+    return;
+  }
+  if (cmd === "/search") {
+    const q = t.slice(7).trim() || "docker caddy";
+    addLine("msg-dim", `[search] 3 hits in 0.49 ms across 2990 chunks for "${q}"`);
+    addLine("msg-tool", "  [1] docs/LOW_VRAM_GUIDE.md (L1-L45, score=18.4)\n  [2] homelab/Caddyfile (L1-L28, score=15.2)\n  [3] docs/A_TO_Z_LOCAL_AI_GUIDE.md (L92-L130, score=12.9)");
+    return;
+  }
+
+  addCard("you", t);
+  if (state.rag) {
+    addLine("msg-dim", "rag · LOW_VRAM_GUIDE.md:L1-45  A_TO_Z_LOCAL_AI_GUIDE.md:L28-72");
+  }
+  const low = t.toLowerCase();
+  if (low.includes("moe") || low.includes("4 gb") || low.includes("20b") || low.includes("fit")) {
+    streamReply(
+      "- **Sparse activation:** Only ~3–4B of the 20.9B parameters fire per token, so compute stays small.\n" +
+      "- **Smart GPU + RAM split:** Attention layers + q8_0 KV cache stay on the 4 GB GPU while inactive experts live in system RAM (`--n-cpu-moe 23`).\n" +
+      "- **Direct llama-server:** Skipping Ollama's conservative VRAM margin gained +16.2% speed (9.96 -> 11.57 tok/s).",
+      state.rag ? 412 : 132, state.speed
+    );
+  } else if (low.includes("fine") || low.includes("rag") || low.includes("kb")) {
+    streamReply(
+      "Use **RAG / KB** (`juthi kb add <dir>`) for facts, docs, code, and configs — it uses 0 MB VRAM and updates in <0.5s. " +
+      "Save **fine-tuning (LoRA/QLoRA)** for teaching permanent writing style or output habits (train on Colab/Unsloth, export `.gguf`, load in juthi).",
+      state.rag ? 390 : 124, state.speed
+    );
+  } else if (low.includes("sglang") || low.includes("vllm") || low.includes("ollama")) {
+    streamReply(
+      "`llama.cpp` (`llama-server`) is #1 for single-user low-VRAM PCs. Ollama wraps it for easy downloads (`ollama pull`). " +
+      "`vLLM` and `SGLang` shine on big server GPUs (24–80 GB+) serving many users at once.",
+      state.rag ? 360 : 118, state.speed
+    );
+  } else {
+    addLine("msg-tool", "→ search_kb({\"query\":\"" + t.slice(0, 32).replace(/"/g, "") + "\",\"top_k\":3})");
+    streamReply(
+      `This is a simulated browser preview of juthi running ${state.model} (${state.speed} tok/s). ` +
+      "Install it locally with `go build` + `juthi setup` to talk to your real GPU and knowledge base! Try `/guide`, `/setup`, `/model 9b`, or `/search caddy`.",
+      state.rag ? 340 : 112, state.speed
+    );
+  }
+}
+
+form.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const val = inp.value;
+  inp.value = "";
+  handleCommand(val);
+});
+
+document.querySelectorAll(".chip").forEach((btn) => {
+  btn.addEventListener("click", () => handleCommand(btn.dataset.cmd));
+});
+
+document.getElementById("p-model").addEventListener("click", () => handleCommand(state.model.includes("20b") ? "/model 9b" : "/model 20b"));
+document.getElementById("p-think").addEventListener("click", () => handleCommand("/think"));
+document.getElementById("p-rag").addEventListener("click", () => handleCommand("/rag"));
+document.getElementById("p-ops").addEventListener("click", () => handleCommand("/ops"));
+document.getElementById("p-tools").addEventListener("click", () => handleCommand("/tools"));
+
+addLine("msg-dim", "Welcome to juthi · Direct CUDA engine + BM25 RAG · Click any chip above or type /help");
+syncUI();
+</script>
+</body>
+</html>

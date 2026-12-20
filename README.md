@@ -6,6 +6,8 @@
 
 ![juthi Bubble Tea TUI Dashboard](docs/screenshots/tui-dashboard.png)
 
+**[▶ Try the Interactive Browser Demo (GitHub Pages)](https://juthinikhil.github.io/juthi/)** — click through the TUI, toggle `RAG`/`OPS`, switch `20b`/`9b`, run `/setup`, `/guide`, and `/search` right in your browser before installing!
+
 ## New to Local AI? Read This First!
 - **[A-to-Z Local AI Guide (Beginner-Friendly!)](docs/A_TO_Z_LOCAL_AI_GUIDE.md)** — plain-English answers to **everything**:
   - What `4B` / `9B` / `20B`, quantization, VRAM vs RAM, MoE, and context windows mean
@@ -37,6 +39,8 @@ go build -ldflags="-s -w" -o ~/.local/bin/juthi ./cmd/juthi
 juthi setup      # auto-detects GPU, RAM, CPU cores, Ollama models & KB folders
 juthi            # launch the GUI-style TUI!
 ```
+
+![juthi Guided Setup Wizard](docs/screenshots/setup.png)
 
 Want to understand **why** big models work on low VRAM (and how to tweak your own flags)?
 ```bash
