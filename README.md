@@ -2,6 +2,8 @@
 
 > **Run 9B–20B+ local AI models smoothly on low-VRAM PCs (4–8 GB GPU)** — with a rookie-friendly setup wizard, a zero-VRAM BM25 knowledge base (RAG), a sleek GUI-style **Go + Bubble Tea** TUI, and full manual tweakability when you're ready.
 
+![juthi Bubble Tea TUI Dashboard](docs/screenshots/tui-dashboard.png)
+
 ## Why `juthi`?
 Most beginners hit the same wall with local AI: *"I only have a 4 GB GPU — big models are painfully slow or won't fit."*
 
@@ -29,6 +31,8 @@ Want to understand **why** big models work on low VRAM (and how to tweak your ow
 juthi guide
 ```
 Or read the full deep dive: **[docs/LOW_VRAM_GUIDE.md](docs/LOW_VRAM_GUIDE.md)** (includes real benchmarks showing what helped *and* what hurt!).
+
+![juthi guide — Low-VRAM Architecture Guide](docs/screenshots/guide.png)
 
 ---
 
