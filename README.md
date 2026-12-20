@@ -1,8 +1,20 @@
 # juthi
 
-> **Run 9B–20B+ local AI models smoothly on low-VRAM PCs (4–8 GB GPU)** — with a rookie-friendly setup wizard, a zero-VRAM BM25 knowledge base (RAG), a sleek GUI-style **Go + Bubble Tea** TUI, and full manual tweakability when you're ready.
+**Run 9B–20B+ local AI models on low-VRAM PCs (4–8 GB GPU) — and actually understand how everything works from A to Z.**
+
+> Built for **total beginners** ("dummies welcome!") *and* **power users**: auto-detects your GPU & models, sets up a **zero-VRAM BM25 knowledge base (RAG)** in seconds, wraps direct CUDA `llama-server` inside a sleek **Go + Bubble Tea** dashboard TUI, and leaves every flag open for you to tweak in `config.json`.
 
 ![juthi Bubble Tea TUI Dashboard](docs/screenshots/tui-dashboard.png)
+
+## New to Local AI? Read This First!
+- **[A-to-Z Local AI Guide (Beginner-Friendly!)](docs/A_TO_Z_LOCAL_AI_GUIDE.md)** — plain-English answers to **everything**:
+  - What `4B` / `9B` / `20B`, quantization, VRAM vs RAM, MoE, and context windows mean
+  - Where & how to download LLMs (Ollama vs Hugging Face GGUF)
+  - **`llama.cpp` vs Ollama vs LM Studio vs vLLM vs SGLang** — which server is for you
+  - **RAG & Knowledge Bases** (BM25 vs embeddings, chunking, secret safety)
+  - **Prompting vs RAG vs Fine-Tuning (LoRA/QLoRA)** — and when to actually fine-tune
+  - How tool calling & agents work, plus a 10-step checklist and 1-line glossary
+- **[Low-VRAM Architecture & Real Benchmarks](docs/LOW_VRAM_GUIDE.md)** — measured numbers on a 4 GB laptop GPU (what gave **+16.2%** *and* what hurt by **-30%**)
 
 ## Why `juthi`?
 Most beginners hit the same wall with local AI: *"I only have a 4 GB GPU — big models are painfully slow or won't fit."*
@@ -105,7 +117,8 @@ internal/tools/          # read_file, write_file, edit_file, bash, search_kb
 internal/rag/            # Pure-Go BM25 indexer, secret redaction & search
 internal/session/        # JSON session save/load & Markdown export
 internal/tui/            # Bubble Tea + Lipgloss dashboard TUI
-docs/LOW_VRAM_GUIDE.md   # Architecture deep dive + real benchmarks
+docs/A_TO_Z_LOCAL_AI_GUIDE.md  # Complete beginner A-to-Z guide (LLMs, servers, RAG, fine-tuning)
+docs/LOW_VRAM_GUIDE.md         # Architecture deep dive + real benchmarks
 ```
 
 ## License
