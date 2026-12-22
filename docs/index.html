@@ -115,6 +115,8 @@
   .card .lbl { font-weight: 700; display: block; margin-bottom: 2px; }
   .card.you .lbl { color: var(--green); }
   .card.bot .lbl { color: var(--accent); }
+  .card code { color: var(--amber); background: var(--pill); padding: 0 4px; border-radius: 3px; }
+  .card strong { font-weight: 700; }
 
   .sidebar {
     border: 1px solid var(--border); border-radius: 8px; padding: 12px;
@@ -376,6 +378,15 @@ function addCard(who, text) {
   return body;
 }
 
+// Like the real TUI: stream raw, render markdown (bold/code/bullets) on finish.
+function mdLite(text) {
+  return text
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/^- /gm, "• ");
+}
+
 function streamReply(text, promptTok, rate) {
   state.busy = true;
   const body = addCard("juthi", "");
@@ -390,7 +401,7 @@ function streamReply(text, promptTok, rate) {
       i++;
     } else {
       clearInterval(timer);
-      body.textContent = text;
+      body.innerHTML = mdLite(text);
       const outTok = Math.max(12, Math.round(text.length / 4));
       state.ctx = promptTok;
       document.getElementById("s-speed").textContent = `${rate.toFixed(1)} tok/s`;
