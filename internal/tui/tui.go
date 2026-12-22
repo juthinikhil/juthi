@@ -15,6 +15,7 @@ import (
 	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/lipgloss"
 
 	"juthi/internal/client"
@@ -139,6 +140,8 @@ type Model struct {
 	history   []string
 	wrapped   []string
 	wrapWidth int
+	md        *glamour.TermRenderer
+	mdWidth   int
 	vp        viewport.Model
 	input    textarea.Model
 	spin     spinner.Model
@@ -295,7 +298,7 @@ func New(cfg Config) Model {
 				if role == "user" && content != "" {
 					m.append(youCardStyle.Render(youLabelStyle.Render("you") + "\n" + shortPreview(content, 240)))
 				} else if role == "assistant" && content != "" {
-					m.append(botCardStyle.Render(botLabelStyle.Render("juthi") + "\n" + content))
+					m.append(botCardStyle.Render(botLabelStyle.Render("juthi") + "\n" + m.renderMarkdown(content)))
 					m.lastReply = content
 				}
 			}
@@ -696,7 +699,7 @@ func (m Model) handleSlash(line string) (Model, tea.Cmd) {
 			if role == "user" && content != "" {
 				m.append(youCardStyle.Render(youLabelStyle.Render("you") + "\n" + shortPreview(content, 240)))
 			} else if role == "assistant" && content != "" {
-				m.append(botCardStyle.Render(botLabelStyle.Render("juthi") + "\n" + content))
+				m.append(botCardStyle.Render(botLabelStyle.Render("juthi") + "\n" + m.renderMarkdown(content)))
 				m.lastReply = content
 			}
 		}
@@ -874,7 +877,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.liveThink = ""
 		if m.streamBuf != "" {
 			m.lastReply = m.streamBuf
-			m.append(botCardStyle.Render(botLabelStyle.Render("juthi") + "\n" + m.streamBuf))
+			m.append(botCardStyle.Render(botLabelStyle.Render("juthi") + "\n" + m.renderMarkdown(m.streamBuf)))
 			m.streamBuf = ""
 		}
 		if strings.Contains(msg.line, "in=") {
@@ -917,7 +920,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.streamBuf != "" {
 			m.lastReply = m.streamBuf
-			m.append(botCardStyle.Render(botLabelStyle.Render("juthi") + "\n" + m.streamBuf))
+			m.append(botCardStyle.Render(botLabelStyle.Render("juthi") + "\n" + m.renderMarkdown(m.streamBuf)))
 			m.streamBuf = ""
 		}
 		m.liveThink = ""
