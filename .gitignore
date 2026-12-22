@@ -10,6 +10,10 @@ config.json
 .juthi_last.txt
 *.log
 
+# Python (scripts/bench.py)
+__pycache__/
+*.pyc
+
 # Secrets / OS / Editor
 .env
 .env.*
