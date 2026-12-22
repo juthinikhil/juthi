@@ -90,6 +90,12 @@ type streamTokenMsg struct {
 	reasoning bool
 }
 
+type renderTickMsg struct{}
+
+type vramMsg string
+
+func vramCmd() tea.Msg { return vramMsg(engine.VRAMUsage()) }
+
 type turnStatusMsg struct {
 	line string
 }
@@ -128,10 +134,12 @@ type streamEvent struct {
 
 // All mutable UI fields are value-safe (no strings.Builder on Model!)
 type Model struct {
-	cfg      Config
-	messages []map[string]any
-	history  []string
-	vp       viewport.Model
+	cfg       Config
+	messages  []map[string]any
+	history   []string
+	wrapped   []string
+	wrapWidth int
+	vp        viewport.Model
 	input    textarea.Model
 	spin     spinner.Model
 	width    int
@@ -140,10 +148,13 @@ type Model struct {
 	vram     string
 	showSide bool
 
-	streamBuf string
-	liveThink string
-	cancelFn  context.CancelFunc
-	events    chan streamEvent
+	streamBuf     string
+	liveThink     string
+	lastRender    time.Time
+	renderPending bool
+	cwdBase       string
+	cancelFn      context.CancelFunc
+	events        chan streamEvent
 
 	promptHist  []string
 	histIdx     int
@@ -260,13 +271,15 @@ func New(cfg Config) Model {
 		{"role": "system", "content": BuildSystem(cfg)},
 	}
 
+	cwd, _ := os.Getwd()
 	m := Model{
 		cfg:         cfg,
 		messages:    msgs,
 		vp:          vp,
 		input:       ta,
 		spin:        sp,
-		vram:        engine.VRAMUsage(),
+		vram:        "…",
+		cwdBase:     filepath.Base(cwd),
 		showSide:    true,
 		histIdx:     -1,
 		sessionName: "unsaved",
@@ -297,30 +310,51 @@ func New(cfg Config) Model {
 }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(textarea.Blink, m.spin.Tick)
+	return tea.Batch(textarea.Blink, m.spin.Tick, vramCmd)
+}
+
+func wrapLine(line string, width int) string {
+	if width > 4 {
+		return lipgloss.NewStyle().Width(width).Render(line)
+	}
+	return line
 }
 
 func (m *Model) append(line string) {
 	m.history = append(m.history, line)
+	if m.wrapWidth != m.vp.Width {
+		m.rewrap()
+	} else {
+		m.wrapped = append(m.wrapped, wrapLine(line, m.vp.Width))
+	}
 	m.renderViewport()
 }
 
+// rewrap wraps each history block once; per-token renders then only wrap the
+// active stream instead of the whole conversation (O(history) -> O(stream)).
+func (m *Model) rewrap() {
+	m.wrapped = make([]string, len(m.history))
+	for i, line := range m.history {
+		m.wrapped[i] = wrapLine(line, m.vp.Width)
+	}
+	m.wrapWidth = m.vp.Width
+}
+
 func (m *Model) renderViewport() {
-	parts := make([]string, 0, len(m.history)+2)
-	parts = append(parts, m.history...)
+	if m.wrapWidth != m.vp.Width || len(m.wrapped) != len(m.history) {
+		m.rewrap()
+	}
+	parts := make([]string, 0, len(m.wrapped)+2)
+	parts = append(parts, m.wrapped...)
 	if m.busy {
 		if m.liveThink != "" && m.cfg.ShowThinking {
-			parts = append(parts, thinkStyle.Render("think · "+m.liveThink))
+			parts = append(parts, wrapLine(thinkStyle.Render("think · "+m.liveThink), m.vp.Width))
 		}
 		if m.streamBuf != "" {
-			parts = append(parts, botCardStyle.Render(botLabelStyle.Render("juthi")+"\n"+m.streamBuf+"▍"))
+			parts = append(parts, wrapLine(botCardStyle.Render(botLabelStyle.Render("juthi")+"\n"+m.streamBuf+"▍"), m.vp.Width))
 		}
 	}
-	content := strings.Join(parts, "\n")
-	if m.vp.Width > 4 {
-		content = lipgloss.NewStyle().Width(m.vp.Width).Render(content)
-	}
-	m.vp.SetContent(content)
+	m.vp.SetContent(strings.Join(parts, "\n"))
 	m.vp.GotoBottom()
 }
 
@@ -377,6 +411,8 @@ func (m *Model) startTurn(userText string) tea.Cmd {
 	m.busy = true
 	m.streamBuf = ""
 	m.liveThink = ""
+	m.lastRender = time.Time{}
+	m.renderPending = false
 	m.append("")
 	m.append(youCardStyle.Render(youLabelStyle.Render("you") + "\n" + userText))
 
@@ -594,6 +630,7 @@ func (m Model) handleSlash(line string) (Model, tea.Cmd) {
 			return m, nil
 		}
 		cwd, _ := os.Getwd()
+		m.cwdBase = filepath.Base(cwd)
 		m.messages[0] = map[string]any{"role": "system", "content": BuildSystem(m.cfg)}
 		m.append(dimStyle.Render("cwd -> " + cwd))
 	case "/add":
@@ -796,13 +833,38 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.spin, cmd = m.spin.Update(msg)
 		return m, cmd
 
+	case renderTickMsg:
+		m.renderPending = false
+		if m.busy {
+			m.renderViewport()
+			m.lastRender = time.Now()
+		}
+		return m, nil
+
+	case vramMsg:
+		m.vram = string(msg)
+		return m, nil
+
 	case streamTokenMsg:
 		if msg.reasoning {
 			m.liveThink += msg.text
+			if !m.cfg.ShowThinking {
+				return m, waitEvent(m.events)
+			}
 		} else {
 			m.streamBuf += msg.text
 		}
-		m.renderViewport()
+		if time.Since(m.lastRender) >= 40*time.Millisecond {
+			m.renderViewport()
+			m.lastRender = time.Now()
+			return m, waitEvent(m.events)
+		}
+		if !m.renderPending {
+			m.renderPending = true
+			return m, tea.Batch(waitEvent(m.events), tea.Tick(40*time.Millisecond, func(time.Time) tea.Msg {
+				return renderTickMsg{}
+			}))
+		}
 		return m, waitEvent(m.events)
 
 	case turnStatusMsg:
@@ -862,9 +924,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.append(errStyle.Render("error: " + msg.err.Error()))
 		}
-		m.vram = engine.VRAMUsage()
 		m.renderViewport()
-		return m, nil
+		return m, vramCmd
 
 	case engineReadyMsg:
 		m.busy = false
@@ -995,8 +1056,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) renderSidebar(h int) string {
-	cwd, _ := os.Getwd()
-	cwdBase := filepath.Base(cwd)
+	cwdBase := m.cwdBase
 	usedMB, totalMB := parseVRAM(m.vram)
 	vramBar := progressBar(usedMB, totalMB, 12, colAccent)
 	ctxBar := progressBar(m.lastPrompt, m.cfg.App.ContextWindow, 12, colGreen)

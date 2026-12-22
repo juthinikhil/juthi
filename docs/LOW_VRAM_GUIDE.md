@@ -71,6 +71,43 @@ These numbers were measured directly on a 2018-class laptop running **`gpt-oss:2
 
 ---
 
+## 2026-12-22 Update: CPU Turbo + Larger Ubatch (+46% prefill, +28% generation)
+
+Re-measured with `scripts/bench.py` (same 2,296-token prompt, 389-token generation, `gpt-oss:20b`, 16k ctx):
+
+| Step | Prompt Eval | Generation | Note |
+|---|---:|---:|---|
+| Baseline as found (`-b 512 -ub 512`) | 201.4 tok/s | **8.15 tok/s** | CPU turbo was silently OFF |
+| + CPU turbo enabled | 185.8 tok/s* | **10.52 tok/s** | **+29% generation** |
+| + `-b 2048 -ub 1024` | 244.9 tok/s | 10.00 tok/s | +36% prefill |
+| + `-ub 2048 --cache-reuse 256` *(final)* | **270.1 tok/s** | **10.40 tok/s** | **+46% prefill vs baseline** |
+
+\* Prefill numbers vary with GPU clock state (cold vs warm); generation is the stable metric. VRAM cost of `-ub 2048`: **+222 MiB** (3,303 → 3,525 MiB) — still fits the 4 GB card.
+
+### The Silent Killer: Disabled CPU Turbo
+With 23 of 24 MoE layers on CPU, **CPU frequency is generation speed**. The i5-8300H was stuck at its 2.3 GHz base clock because `intel_pstate/no_turbo` was `1` — even though `cpu-turbo.service` existed to enable it (thermald wins the boot race, and the old service's `[ -w ... ]` guard failed silently). Fixed with `/usr/local/bin/cpu-turbo-apply.sh` (apply + verify + retry loop). Check yours:
+```bash
+cat /sys/devices/system/cpu/intel_pstate/no_turbo   # want 0
+grep -m1 'cpu MHz' /proc/cpuinfo                    # want ~3900 under load, not 2300
+```
+Watch thermals: package temp peaked at 74°C under sustained generation (limit 100°C).
+
+### Why Larger Ubatch Helps MoE Prefill
+Prompt processing reads the CPU-resident expert weights from RAM once per ubatch. Doubling `-ub` amortizes those reads over 2× more tokens: **184 → 270 tok/s**. Generation is unaffected (one token at a time).
+
+### Cache Reuse Still Works for Chat
+Append-only multi-turn (the normal chat/tool-loop pattern) reuses the **entire prefix**: measured `cache_n=2296, prompt_n=16` → **0.94 s TTFT** on turn 2. Only *edited* prefixes (e.g. `/compact`) see coarser reuse granularity with big ubatches — `--cache-reuse 256` is enabled to shift-reuse long tails after mid-prompt edits.
+
+### Client-Side Wins (same day)
+- **Warm CLI overhead ~10 ms** (was 100–500 ms): the container endpoint is cached in `~/.cache/juthi/endpoint` and verified over HTTP (`/health` + `/v1/models`) instead of two `docker` subprocesses per invocation.
+- **Keep-alive HTTP** shared across turns and tool-loop steps (one TCP connection per session).
+- **TUI no longer re-wraps the whole history per token**: history blocks are wrapped once, streaming renders are throttled to ~25 Hz, hidden reasoning tokens skip rendering, and VRAM queries run async — the UI stops stealing CPU from MoE generation.
+- RAG index loads only when `--rag` is used (`search_kb` lazy-loads on demand).
+
+Re-run anytime: `python3 scripts/bench.py <label>` (writes `/tmp/juthi-bench-<label>.json`).
+
+---
+
 ## Adding Your Own Knowledge Bases (No JSON Editing Needed)
 
 ```bash

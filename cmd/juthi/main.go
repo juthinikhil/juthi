@@ -352,9 +352,12 @@ func main() {
 	if thinkOverride != "" {
 		think = tui.NormalizeThink(thinkOverride, preset)
 	}
-	ragIdx, _ := rag.Load()
-	if useRAG && ragIdx == nil {
-		fmt.Fprintln(os.Stderr, "[rag] index missing — run `juthi index` first")
+	var ragIdx *rag.Index
+	if useRAG {
+		ragIdx, _ = rag.Load()
+		if ragIdx == nil {
+			fmt.Fprintln(os.Stderr, "[rag] index missing — run `juthi index` first")
+		}
 	}
 
 	ep, err := engine.Start(app, preset, func(s string) { fmt.Fprintln(os.Stderr, s) })

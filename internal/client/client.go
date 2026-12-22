@@ -6,11 +6,30 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
 )
+
+// Shared keep-alive client: tool loops and multi-turn chats reuse one TCP
+// connection instead of a fresh handshake per StreamChat call.
+var httpClient = &http.Client{
+	Timeout: 5 * time.Minute,
+	Transport: &http.Transport{
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     5 * time.Minute,
+		DisableCompression:  true,
+		DialContext:         (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	},
+}
+
+func drainBody(body io.Reader) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 4096))
+}
 
 type ToolCall struct {
 	ID        string
@@ -63,7 +82,15 @@ var harmonyMarkers = []string{
 	"<|call|>",
 }
 
+var toolPrefixes = []string{"functions.", "repo_browser.", "container."}
+
 func (h *harmonyFilter) push(chunk string) {
+	// Fast path: ordinary text with no possible marker prefix skips the
+	// 6-marker scan entirely (most tokens in a harmony stream).
+	if h.mode != modeInHeader && h.buf == "" && !strings.ContainsRune(chunk, '<') {
+		h.emit(chunk)
+		return
+	}
 	h.buf += chunk
 	for {
 		if h.mode == modeInHeader {
@@ -125,7 +152,7 @@ func (h *harmonyFilter) enterHeader(header string) {
 			}
 		}
 		name := strings.TrimSpace(after[:end])
-		for _, prefix := range []string{"functions.", "repo_browser.", "container."} {
+		for _, prefix := range toolPrefixes {
 			name = strings.TrimPrefix(name, prefix)
 		}
 		if name != "" {
@@ -232,14 +259,14 @@ func StreamChat(
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	hc := &http.Client{Timeout: 5 * time.Minute}
 	t0 := time.Now()
-	resp, err := hc.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return Result{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		drainBody(resp.Body)
 		return Result{}, fmt.Errorf("HTTP %d from llama-server", resp.StatusCode)
 	}
 
@@ -257,6 +284,7 @@ func StreamChat(
 		}
 		data := strings.TrimSpace(line[5:])
 		if data == "[DONE]" {
+			drainBody(resp.Body)
 			break
 		}
 		var chunk struct {

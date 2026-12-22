@@ -4,13 +4,25 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"juthi/internal/config"
 )
+
+var healthClient = &http.Client{
+	Timeout: 1500 * time.Millisecond,
+	Transport: &http.Transport{
+		MaxIdleConnsPerHost: 2,
+		IdleConnTimeout:     60 * time.Second,
+		DisableCompression:  true,
+	},
+}
 
 type Preset struct {
 	Key          string
@@ -75,13 +87,66 @@ func Endpoint(app config.Config) (string, error) {
 }
 
 func IsHealthy(endpoint string) bool {
-	c := &http.Client{Timeout: 1500 * time.Millisecond}
-	resp, err := c.Get(endpoint + "/health")
+	resp, err := healthClient.Get(endpoint + "/health")
 	if err != nil {
 		return false
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	return resp.StatusCode == http.StatusOK
+}
+
+func endpointCachePath() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".cache", "juthi", "endpoint")
+}
+
+// warmEndpoint verifies a cached container endpoint over HTTP alone, skipping
+// two docker CLI subprocesses on every warm invocation.
+func warmEndpoint(app config.Config, p Preset) (string, bool) {
+	cp := endpointCachePath()
+	if cp == "" {
+		return "", false
+	}
+	data, err := os.ReadFile(cp)
+	if err != nil {
+		return "", false
+	}
+	ep := strings.TrimSpace(string(data))
+	if ep == "" || !IsHealthy(ep) {
+		return "", false
+	}
+	resp, err := healthClient.Get(ep + "/v1/models")
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	var models struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&models); err != nil {
+		return "", false
+	}
+	for _, m := range models.Data {
+		if m.ID == p.ID {
+			return ep, true
+		}
+	}
+	return "", false
+}
+
+func saveEndpointCache(ep string) {
+	cp := endpointCachePath()
+	if cp == "" {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(cp), 0o755)
+	_ = os.WriteFile(cp, []byte(ep), 0o644)
 }
 
 func ActiveModel(app config.Config) string {
@@ -113,11 +178,11 @@ func VRAMUsage() string {
 	return strings.TrimSpace(string(out))
 }
 
-func UnloadOllama(app config.Config) {
+func UnloadOllama(app config.Config) bool {
 	c := &http.Client{Timeout: 5 * time.Second}
 	resp, err := c.Get(strings.TrimRight(app.OllamaURL, "/") + "/api/ps")
 	if err != nil {
-		return
+		return false
 	}
 	defer resp.Body.Close()
 	var data struct {
@@ -126,8 +191,9 @@ func UnloadOllama(app config.Config) {
 		} `json:"models"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
-		return
+		return false
 	}
+	unloaded := false
 	for _, m := range data.Models {
 		body, _ := json.Marshal(map[string]any{"model": m.Name, "keep_alive": 0})
 		req, err := http.NewRequest(http.MethodPost, strings.TrimRight(app.OllamaURL, "/")+"/api/generate", bytes.NewReader(body))
@@ -136,35 +202,39 @@ func UnloadOllama(app config.Config) {
 		}
 		req.Header.Set("Content-Type", "application/json")
 		if r, err := c.Do(req); err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 4096))
 			r.Body.Close()
+			unloaded = true
 		}
 	}
+	return unloaded
 }
 
 func Stop(app config.Config) error {
 	script := fmt.Sprintf(
-		"for p in $(ps -eo pid,args | grep '[l]lama-server' | grep -- '--port %d' | awk '{print $1}'); do kill -TERM $p 2>/dev/null || true; done; sleep 1; "+
+		"for p in $(ps -eo pid,args | grep '[l]lama-server' | grep -- '--port %d' | awk '{print $1}'); do kill -TERM $p 2>/dev/null || true; done; "+
+			"i=0; while [ $i -lt 32 ]; do ps -eo args | grep '[l]lama-server' | grep -q -- '--port %d' || exit 0; sleep 0.25; i=$((i+1)); done; "+
 			"for p in $(ps -eo pid,args | grep '[l]lama-server' | grep -- '--port %d' | awk '{print $1}'); do kill -9 $p 2>/dev/null || true; done",
-		app.Port, app.Port,
+		app.Port, app.Port, app.Port,
 	)
 	out, err := exec.Command("docker", "exec", app.Container, "sh", "-c", script).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("stop failed: %s (%w)", strings.TrimSpace(string(out)), err)
 	}
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) && ActiveModel(app) != "" {
-		time.Sleep(250 * time.Millisecond)
-	}
 	return nil
 }
 
 func Start(app config.Config, p Preset, logFn func(string)) (string, error) {
+	if ep, ok := warmEndpoint(app, p); ok {
+		return ep, nil
+	}
 	ep, err := Endpoint(app)
 	if err != nil {
 		return "", err
 	}
 	if IsHealthy(ep) {
 		if ActiveModel(app) == p.ID {
+			saveEndpointCache(ep)
 			return ep, nil
 		}
 		if logFn != nil {
@@ -175,8 +245,9 @@ func Start(app config.Config, p Preset, logFn func(string)) (string, error) {
 		}
 	}
 
-	UnloadOllama(app)
-	time.Sleep(700 * time.Millisecond)
+	if UnloadOllama(app) {
+		time.Sleep(700 * time.Millisecond)
+	}
 
 	envPrefix := ""
 	if app.BackendPath != "" {
@@ -199,16 +270,21 @@ func Start(app config.Config, p Preset, logFn func(string)) (string, error) {
 	}
 
 	deadline := time.Now().Add(90 * time.Second)
+	var lastActive time.Time
 	for time.Now().Before(deadline) {
 		if IsHealthy(ep) {
+			saveEndpointCache(ep)
 			if logFn != nil {
 				logFn(fmt.Sprintf("Ready in %.1fs | VRAM: %s | %s/v1", time.Since(t0).Seconds(), VRAMUsage(), ep))
 			}
 			return ep, nil
 		}
-		if time.Since(t0) > 3*time.Second && ActiveModel(app) == "" {
-			tail, _ := exec.Command("docker", "exec", app.Container, "tail", "-n", "20", "/tmp/juthi.log").Output()
-			return "", fmt.Errorf("llama-server exited early:\n%s", strings.TrimSpace(string(tail)))
+		if time.Since(t0) > 3*time.Second && time.Since(lastActive) >= 2*time.Second {
+			lastActive = time.Now()
+			if ActiveModel(app) == "" {
+				tail, _ := exec.Command("docker", "exec", app.Container, "tail", "-n", "20", "/tmp/juthi.log").Output()
+				return "", fmt.Errorf("llama-server exited early:\n%s", strings.TrimSpace(string(tail)))
+			}
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
