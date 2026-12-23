@@ -61,6 +61,7 @@ Flags:
   --no-tools                    Disable tool calls
   --show-think                  Show reasoning tokens
   -y, --yes                     Auto-approve bash calls
+  --theme <name>                TUI theme: tokyo|ocean|catppuccin|gruvbox|mono
   -r, --resume [name]           Resume saved session (default: last)
   --save <name>                 Save one-shot conversation to session
 
@@ -83,6 +84,7 @@ func main() {
 	resumeName := ""
 	saveName := ""
 	attachFile := ""
+	themeOverride := ""
 	cmd := ""
 	prompt := ""
 	var extraPaths []string
@@ -185,6 +187,12 @@ func main() {
 			showThink = true
 		case "-y", "--yes":
 			autoYes = true
+		case "--theme":
+			i++
+			if i >= len(args) {
+				fatal("--theme requires a name (%s)", strings.Join(tui.ThemeNames(), "|"))
+			}
+			themeOverride = args[i]
 		case "--max-tokens":
 			i++
 			if i >= len(args) {
@@ -352,37 +360,44 @@ func main() {
 	if thinkOverride != "" {
 		think = tui.NormalizeThink(thinkOverride, preset)
 	}
+
+	isOneShot := prompt != "" || pipedData != ""
 	var ragIdx *rag.Index
-	if useRAG {
-		ragIdx, _ = rag.Load()
-		if ragIdx == nil {
-			fmt.Fprintln(os.Stderr, "[rag] index missing — run `juthi index` first")
+	ep := ""
+	if isOneShot {
+		if useRAG {
+			ragIdx, _ = rag.Load()
+			if ragIdx == nil {
+				fmt.Fprintln(os.Stderr, "[rag] index missing — run `juthi index` first")
+			}
+		}
+		var err error
+		ep, err = engine.Start(app, preset, func(s string) { fmt.Fprintln(os.Stderr, s) })
+		if err != nil {
+			fatal("%v", err)
 		}
 	}
 
-	ep, err := engine.Start(app, preset, func(s string) { fmt.Fprintln(os.Stderr, s) })
-	if err != nil {
-		fatal("%v", err)
-	}
-
 	cfg := tui.Config{
-		App:          app,
-		Preset:       preset,
-		Think:        think,
-		Ops:          ops,
-		RAG:          useRAG,
-		UseTools:     useTools,
-		ShowThinking: showThink,
-		AutoYes:      autoYes,
-		MaxTokens:    maxTokens,
-		Temperature:  temperature,
-		SystemExtra:  systemExtra,
-		ResumeName:   resumeName,
-		Endpoint:     ep,
-		RagIndex:     ragIdx,
+		App:            app,
+		Preset:         preset,
+		Think:          think,
+		Ops:            ops,
+		RAG:            useRAG,
+		UseTools:       useTools,
+		ShowThinking:   showThink,
+		AutoYes:        autoYes,
+		MaxTokens:      maxTokens,
+		Temperature:    temperature,
+		SystemExtra:    systemExtra,
+		ResumeName:     resumeName,
+		Endpoint:       ep,
+		Theme:          themeOverride,
+		LoadRAGOnStart: useRAG && !isOneShot,
+		RagIndex:       ragIdx,
 	}
 
-	if prompt != "" || pipedData != "" {
+	if isOneShot {
 		combined := fileBlock + prompt
 		if pipedData != "" {
 			if prompt != "" {
@@ -395,7 +410,7 @@ func main() {
 		return
 	}
 
-	p := tea.NewProgram(tui.New(cfg), tea.WithAltScreen())
+	p := tea.NewProgram(tui.New(cfg), tea.WithAltScreen(), tea.WithMouseCellMotion())
 	if _, err := p.Run(); err != nil {
 		fatal("tui error: %v", err)
 	}

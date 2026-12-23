@@ -2,7 +2,9 @@ package rag
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
+	"encoding/gob"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -73,21 +75,27 @@ var stopwords = map[string]bool{
 	"used": true, "runs": true, "running": true,
 }
 
+type Posting struct {
+	ChunkID int
+	TF      int
+}
+
 type Chunk struct {
 	Source    string         `json:"source"`
 	StartLine int            `json:"start_line"`
 	EndLine   int            `json:"end_line"`
 	Text      string         `json:"text"`
 	Len       int            `json:"len"`
-	TF        map[string]int `json:"tf"`
+	TF        map[string]int `json:"tf,omitempty"`
 }
 
 type Index struct {
-	Version   int            `json:"version"`
-	FileCount int            `json:"file_count"`
-	AvgLen    float64        `json:"avg_len"`
-	DF        map[string]int `json:"df"`
-	Chunks    []Chunk        `json:"chunks"`
+	Version   int                  `json:"version"`
+	FileCount int                  `json:"file_count"`
+	AvgLen    float64              `json:"avg_len"`
+	DF        map[string]int       `json:"df"`
+	Chunks    []Chunk              `json:"chunks"`
+	Postings  map[string][]Posting `json:"-"`
 }
 
 type Hit struct {
@@ -96,6 +104,14 @@ type Hit struct {
 }
 
 func IndexPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ".juthi_rag.gob"
+	}
+	return filepath.Join(home, ".juthi_rag.gob")
+}
+
+func legacyIndexPath() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ".juthi_rag.json"
@@ -380,36 +396,71 @@ func Build(paths []string, routerBackupDir string) (*Index, error) {
 		avg = float64(totalLen) / float64(len(chunks))
 	}
 
+	postings := make(map[string][]Posting, len(df))
+	for id := range chunks {
+		for term, tf := range chunks[id].TF {
+			postings[term] = append(postings[term], Posting{ChunkID: id, TF: tf})
+		}
+		// Drop per-chunk TF maps before saving: Postings stores everything Search needs.
+		chunks[id].TF = nil
+	}
+
 	idx := &Index{
-		Version:   1,
+		Version:   2,
 		FileCount: fileCount,
 		AvgLen:    avg,
 		DF:        df,
 		Chunks:    chunks,
+		Postings:  postings,
 	}
 	outPath := IndexPath()
-	blob, err := json.Marshal(idx)
+	f, err := os.Create(outPath)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(outPath, blob, 0o644); err != nil {
+	if err := gob.NewEncoder(f).Encode(idx); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
 		return nil, err
 	}
 	return idx, nil
 }
 
 func bytesHasNull(b []byte) bool {
-	for _, c := range b {
-		if c == 0 {
-			return true
-		}
+	return bytes.IndexByte(b, 0) >= 0
+}
+
+func (idx *Index) ensurePostings() {
+	if len(idx.Postings) > 0 || len(idx.Chunks) == 0 {
+		return
 	}
-	return false
+	postings := make(map[string][]Posting, len(idx.DF))
+	for id := range idx.Chunks {
+		for term, tf := range idx.Chunks[id].TF {
+			postings[term] = append(postings[term], Posting{ChunkID: id, TF: tf})
+		}
+		idx.Chunks[id].TF = nil
+	}
+	idx.Postings = postings
 }
 
 func Load() (*Index, error) {
 	p := IndexPath()
-	data, err := os.ReadFile(p)
+	if f, err := os.Open(p); err == nil {
+		defer f.Close()
+		var idx Index
+		if err := gob.NewDecoder(f).Decode(&idx); err != nil {
+			return nil, fmt.Errorf("invalid RAG gob index %s: %w", p, err)
+		}
+		idx.ensurePostings()
+		return &idx, nil
+	}
+
+	// Fallback: load legacy JSON index and build inverted postings in memory.
+	lp := legacyIndexPath()
+	data, err := os.ReadFile(lp)
 	if err != nil {
 		return nil, fmt.Errorf("RAG index not found at %s (run `juthi index`)", p)
 	}
@@ -417,6 +468,7 @@ func Load() (*Index, error) {
 	if err := json.Unmarshal(data, &idx); err != nil {
 		return nil, fmt.Errorf("invalid RAG index: %w", err)
 	}
+	idx.ensurePostings()
 	return &idx, nil
 }
 
@@ -424,6 +476,7 @@ func (idx *Index) Search(query string, topK int) []Hit {
 	if idx == nil || len(idx.Chunks) == 0 {
 		return nil
 	}
+	idx.ensurePostings()
 	qTokens := Tokenize(query)
 	if len(qTokens) == 0 {
 		return nil
@@ -439,28 +492,37 @@ func (idx *Index) Search(query string, topK int) []Hit {
 
 	n := float64(len(idx.Chunks))
 	const k1, b = 1.5, 0.75
-	var scored []Hit
-	for _, ch := range idx.Chunks {
-		score := 0.0
-		for _, term := range uniq {
-			tf := float64(ch.TF[term])
-			if tf == 0 {
-				continue
-			}
-			df := float64(idx.DF[term])
-			idf := math.Log((n-df+0.5)/(df+0.5) + 1.0)
-			dl := float64(ch.Len)
-			score += idf * (tf * (k1 + 1.0)) / (tf + k1*(1.0-b+b*(dl/idx.AvgLen)))
+	scores := map[int]float64{}
+	for _, term := range uniq {
+		plist := idx.Postings[term]
+		if len(plist) == 0 {
+			continue
 		}
-		if score > 0 {
-			boost := 1.0
-			if strings.Contains(ch.Source, "/ai-knowledge/") ||
-				strings.HasPrefix(ch.Source, "router:") ||
-				strings.Contains(ch.Source, "/homelab-stack/") {
-				boost = 1.35
-			}
-			scored = append(scored, Hit{Score: score * boost, Chunk: ch})
+		df := float64(idx.DF[term])
+		if df == 0 {
+			df = float64(len(plist))
 		}
+		idf := math.Log((n-df+0.5)/(df+0.5) + 1.0)
+		for _, p := range plist {
+			dl := float64(idx.Chunks[p.ChunkID].Len)
+			tf := float64(p.TF)
+			scores[p.ChunkID] += idf * (tf * (k1 + 1.0)) / (tf + k1*(1.0-b+b*(dl/idx.AvgLen)))
+		}
+	}
+	if len(scores) == 0 {
+		return nil
+	}
+
+	scored := make([]Hit, 0, len(scores))
+	for id, score := range scores {
+		ch := idx.Chunks[id]
+		boost := 1.0
+		if strings.Contains(ch.Source, "/ai-knowledge/") ||
+			strings.HasPrefix(ch.Source, "router:") ||
+			strings.Contains(ch.Source, "/homelab-stack/") {
+			boost = 1.35
+		}
+		scored = append(scored, Hit{Score: score * boost, Chunk: ch})
 	}
 
 	sort.Slice(scored, func(i, j int) bool { return scored[i].Score > scored[j].Score })

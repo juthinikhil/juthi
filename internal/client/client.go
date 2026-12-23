@@ -220,6 +220,40 @@ func (h *harmonyFilter) finish() {
 	h.flushTool()
 }
 
+type sseToolCall struct {
+	Index    int    `json:"index"`
+	ID       string `json:"id"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+type sseChoice struct {
+	Delta struct {
+		Content          string        `json:"content"`
+		Reasoning        string        `json:"reasoning"`
+		ReasoningContent string        `json:"reasoning_content"`
+		ToolCalls        []sseToolCall `json:"tool_calls"`
+	} `json:"delta"`
+}
+
+type sseChunk struct {
+	Choices []sseChoice `json:"choices"`
+	Usage   *struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+	} `json:"usage"`
+	Timings *struct {
+		PredictedPerSecond float64 `json:"predicted_per_second"`
+	} `json:"timings"`
+}
+
+var (
+	sseDataPrefix = []byte("data:")
+	sseDoneToken  = []byte("[DONE]")
+)
+
 func StreamChat(
 	ctx context.Context,
 	endpoint string,
@@ -277,41 +311,22 @@ func StreamChat(
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	var chunk sseChunk
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "data:") {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if !bytes.HasPrefix(line, sseDataPrefix) {
 			continue
 		}
-		data := strings.TrimSpace(line[5:])
-		if data == "[DONE]" {
+		data := bytes.TrimSpace(line[len(sseDataPrefix):])
+		if len(data) == 0 {
+			continue
+		}
+		if bytes.Equal(data, sseDoneToken) {
 			drainBody(resp.Body)
 			break
 		}
-		var chunk struct {
-			Choices []struct {
-				Delta struct {
-					Content          string `json:"content"`
-					Reasoning        string `json:"reasoning"`
-					ReasoningContent string `json:"reasoning_content"`
-					ToolCalls        []struct {
-						Index    int    `json:"index"`
-						ID       string `json:"id"`
-						Function struct {
-							Name      string `json:"name"`
-							Arguments string `json:"arguments"`
-						} `json:"function"`
-					} `json:"tool_calls"`
-				} `json:"delta"`
-			} `json:"choices"`
-			Usage *struct {
-				PromptTokens     int `json:"prompt_tokens"`
-				CompletionTokens int `json:"completion_tokens"`
-			} `json:"usage"`
-			Timings *struct {
-				PredictedPerSecond float64 `json:"predicted_per_second"`
-			} `json:"timings"`
-		}
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+		chunk = sseChunk{}
+		if err := json.Unmarshal(data, &chunk); err != nil {
 			continue
 		}
 		if chunk.Usage != nil {

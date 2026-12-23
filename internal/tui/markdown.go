@@ -11,15 +11,17 @@ import (
 func strPtr(s string) *string { return &s }
 func uintPtr(u uint) *uint    { return &u }
 
-// juthiMDStyle adapts glamour's dark style to the TUI palette and removes the
-// document margin so rendered markdown fits inside the chat card.
-func juthiMDStyle() ansi.StyleConfig {
+// juthiMDStyle adapts glamour's dark style to the active TUI theme and removes
+// the outer margin so rendered markdown fits cleanly inside the chat card.
+func juthiMDStyle(t Theme) ansi.StyleConfig {
 	s := styles.DarkStyleConfig
-	text := strPtr("#E2E8F0")
-	accent := strPtr("#5CE1E6")
-	amber := strPtr("#FBBF24")
-	blue := strPtr("#38BDF8")
-	surface := strPtr("#0F172A")
+	text := strPtr(string(t.Text))
+	accent := strPtr(string(t.Accent))
+	secondary := strPtr(string(t.Secondary))
+	codeFg := strPtr(string(t.CodeFg))
+	codeBg := strPtr(string(t.CodeBg))
+	link := strPtr(string(t.Link))
+	muted := strPtr(string(t.Muted))
 
 	s.Document.Margin = uintPtr(0)
 	s.Document.Color = text
@@ -33,23 +35,28 @@ func juthiMDStyle() ansi.StyleConfig {
 		h.Prefix = ""
 		h.Suffix = ""
 	}
-	s.Code.Color = amber
-	s.Code.BackgroundColor = surface
-	s.Link.Color = blue
-	s.LinkText.Color = blue
+	s.Code.Color = codeFg
+	s.Code.BackgroundColor = codeBg
+	s.CodeBlock.Margin = uintPtr(0)
+	s.CodeBlock.BackgroundColor = codeBg
+	s.BlockQuote.Color = muted
+	s.List.LevelIndent = 2
+	s.Link.Color = link
+	s.LinkText.Color = link
+	s.Strong.Color = secondary
 	return s
 }
 
 // renderMarkdown renders a completed assistant reply once (streaming stays
-// raw). The renderer is cached per width; on failure the raw text is used.
+// raw). The renderer is cached per width+theme; on failure the raw text is used.
 func (m *Model) renderMarkdown(content string) string {
 	width := m.vp.Width - 2 // card left border + padding
 	if width < 20 {
 		width = 20
 	}
-	if m.md == nil || m.mdWidth != width {
+	if m.md == nil || m.mdWidth != width || m.mdTheme != m.styles.theme.Name {
 		r, err := glamour.NewTermRenderer(
-			glamour.WithStyles(juthiMDStyle()),
+			glamour.WithStyles(juthiMDStyle(m.styles.theme)),
 			glamour.WithWordWrap(width),
 		)
 		if err != nil {
@@ -57,6 +64,7 @@ func (m *Model) renderMarkdown(content string) string {
 		}
 		m.md = r
 		m.mdWidth = width
+		m.mdTheme = m.styles.theme.Name
 	}
 	out, err := m.md.Render(content)
 	if err != nil {

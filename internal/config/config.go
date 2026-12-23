@@ -12,6 +12,7 @@ type ModelConfig struct {
 	BlobPath     string   `json:"blob_path"`
 	DefaultThink string   `json:"default_think"`
 	Harmony      bool     `json:"harmony"`
+	Endpoint     string   `json:"endpoint,omitempty"`
 	Args         []string `json:"args"`
 }
 
@@ -25,6 +26,7 @@ type Config struct {
 	LlamaServerBin  string        `json:"llama_server_bin"`
 	ContextWindow   int           `json:"context_window"`
 	DefaultModel    string        `json:"default_model"`
+	Theme           string        `json:"theme,omitempty"`
 	SystemPrompt    string        `json:"system_prompt"`
 	OpsContext      string        `json:"ops_context"`
 	RagPaths        []string      `json:"rag_paths"`

@@ -15,6 +15,15 @@ import (
 	"juthi/internal/config"
 )
 
+var ollamaClient = &http.Client{
+	Timeout: 5 * time.Second,
+	Transport: &http.Transport{
+		MaxIdleConnsPerHost: 2,
+		IdleConnTimeout:     60 * time.Second,
+		DisableCompression:  true,
+	},
+}
+
 var healthClient = &http.Client{
 	Timeout: 1500 * time.Millisecond,
 	Transport: &http.Transport{
@@ -30,6 +39,7 @@ type Preset struct {
 	BlobPath     string
 	DefaultThink string
 	Harmony      bool
+	Endpoint     string
 	Args         []string
 }
 
@@ -40,6 +50,7 @@ func FromConfig(m config.ModelConfig) Preset {
 		BlobPath:     m.BlobPath,
 		DefaultThink: m.DefaultThink,
 		Harmony:      m.Harmony,
+		Endpoint:     m.Endpoint,
 		Args:         m.Args,
 	}
 }
@@ -104,8 +115,8 @@ func endpointCachePath() string {
 	return filepath.Join(home, ".cache", "juthi", "endpoint")
 }
 
-// warmEndpoint verifies a cached container endpoint over HTTP alone, skipping
-// two docker CLI subprocesses on every warm invocation.
+// warmEndpoint verifies a cached container endpoint with a single HTTP GET to
+// /v1/models (proves both health and active model ID), skipping docker CLI calls.
 func warmEndpoint(app config.Config, p Preset) (string, bool) {
 	cp := endpointCachePath()
 	if cp == "" {
@@ -116,7 +127,7 @@ func warmEndpoint(app config.Config, p Preset) (string, bool) {
 		return "", false
 	}
 	ep := strings.TrimSpace(string(data))
-	if ep == "" || !IsHealthy(ep) {
+	if ep == "" {
 		return "", false
 	}
 	resp, err := healthClient.Get(ep + "/v1/models")
@@ -124,6 +135,10 @@ func warmEndpoint(app config.Config, p Preset) (string, bool) {
 		return "", false
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return "", false
+	}
 	var models struct {
 		Data []struct {
 			ID string `json:"id"`
@@ -179,8 +194,7 @@ func VRAMUsage() string {
 }
 
 func UnloadOllama(app config.Config) bool {
-	c := &http.Client{Timeout: 5 * time.Second}
-	resp, err := c.Get(strings.TrimRight(app.OllamaURL, "/") + "/api/ps")
+	resp, err := ollamaClient.Get(strings.TrimRight(app.OllamaURL, "/") + "/api/ps")
 	if err != nil {
 		return false
 	}
@@ -201,7 +215,7 @@ func UnloadOllama(app config.Config) bool {
 			continue
 		}
 		req.Header.Set("Content-Type", "application/json")
-		if r, err := c.Do(req); err == nil {
+		if r, err := ollamaClient.Do(req); err == nil {
 			_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 4096))
 			r.Body.Close()
 			unloaded = true
@@ -225,6 +239,9 @@ func Stop(app config.Config) error {
 }
 
 func Start(app config.Config, p Preset, logFn func(string)) (string, error) {
+	if p.Endpoint != "" {
+		return strings.TrimRight(p.Endpoint, "/"), nil
+	}
 	if ep, ok := warmEndpoint(app, p); ok {
 		return ep, nil
 	}
@@ -286,7 +303,7 @@ func Start(app config.Config, p Preset, logFn func(string)) (string, error) {
 				return "", fmt.Errorf("llama-server exited early:\n%s", strings.TrimSpace(string(tail)))
 			}
 		}
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
 	}
 	return "", fmt.Errorf("timed out waiting for llama-server /health")
 }
