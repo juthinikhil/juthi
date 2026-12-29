@@ -281,6 +281,9 @@ func StreamChat(
 	}
 	if effort != "" {
 		payload["reasoning_effort"] = effort
+		if strings.EqualFold(effort, "none") || strings.EqualFold(effort, "off") {
+			payload["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
+		}
 	}
 
 	body, err := json.Marshal(payload)

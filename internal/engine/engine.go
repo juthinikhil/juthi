@@ -36,6 +36,7 @@ var healthClient = &http.Client{
 type Preset struct {
 	Key          string
 	ID           string
+	Role         string
 	BlobPath     string
 	DefaultThink string
 	Harmony      bool
@@ -47,6 +48,7 @@ func FromConfig(m config.ModelConfig) Preset {
 	return Preset{
 		Key:          m.Key,
 		ID:           m.ID,
+		Role:         m.Role,
 		BlobPath:     m.BlobPath,
 		DefaultThink: m.DefaultThink,
 		Harmony:      m.Harmony,

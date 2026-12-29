@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +17,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"juthi/internal/client"
+	"juthi/internal/cluster"
 	"juthi/internal/config"
 	"juthi/internal/engine"
 	"juthi/internal/rag"
@@ -46,6 +49,10 @@ Chat, Pipe & Sessions:
   juthi -p "your prompt"        One-shot query
   juthi -r [name]               Resume last (or named) saved session in TUI
   juthi sessions                List saved sessions
+  juthi cluster                 Live status across both laptops & MCP bridges
+  juthi update [--win]          Pull (if clean), test, and rebuild juthi (+ optional juthi.exe)
+  juthi all "prompt"            Broadcast read-only prompt to all 4 bridge agents
+  juthi ask <agent> "prompt"    Query desktop:agy|juthi:agy|juthi:qwen|juthi:opencode
   juthi start [model] | stop | status
   juthi init                    Create starter config.json without wizard
 
@@ -95,7 +102,7 @@ func main() {
 		case "-h", "--help", "help":
 			printHelp()
 			return
-		case "init", "setup", "guide", "kb", "start", "stop", "status", "index", "search", "sessions", "rag-stats":
+		case "init", "setup", "guide", "kb", "start", "stop", "status", "index", "search", "sessions", "rag-stats", "cluster", "update", "all", "broadcast", "ask":
 			if cmd == "" {
 				cmd = args[i]
 				if cmd == "start" && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
@@ -105,10 +112,21 @@ func main() {
 					}
 					preset = p
 					i++
-				} else if cmd == "index" || cmd == "kb" {
+				} else if cmd == "index" || cmd == "kb" || cmd == "ask" || cmd == "update" {
 					for i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 						i++
 						extraPaths = append(extraPaths, args[i])
+					}
+					if cmd == "update" {
+						for i+1 < len(args) {
+							i++
+							extraPaths = append(extraPaths, args[i])
+						}
+					}
+				} else if cmd == "all" || cmd == "broadcast" {
+					if i+1 < len(args) {
+						prompt = strings.Join(args[i+1:], " ")
+						i = len(args)
 					}
 				} else if cmd == "search" {
 					i++
@@ -269,6 +287,38 @@ func main() {
 			model = "none"
 		}
 		fmt.Printf("engine:   %s\nmodel:    %s\nvram:     %s\nendpoint: %s/v1\nconfig:   %s\n", state, model, engine.VRAMUsage(), ep, config.Path())
+		return
+	case "cluster":
+		s := cluster.Probe(app)
+		fmt.Printf("local (%s):\n  ollama: %v (%d ms) active=%s models=%v\n  bridge: %v\n",
+			s.LocalNode, s.LocalOllamaUp, s.LocalOllamaMs, emptyDash(s.LocalActiveModel), s.LocalModels, s.LocalBridgeUp)
+		fmt.Printf("peer (%s):\n  ollama: %v (%d ms) active=%s models=%v\n  bridge: %v\n",
+			s.PeerNode, s.PeerOllamaUp, s.PeerOllamaMs, emptyDash(s.PeerActiveModel), s.PeerModels, s.PeerBridgeUp)
+		return
+	case "update":
+		handleUpdate(extraPaths)
+		return
+	case "all", "broadcast":
+		if prompt == "" {
+			fatal("usage: juthi all <prompt>")
+		}
+		replies := cluster.Broadcast(context.Background(), app, cluster.DefaultTargets(), prompt, "plan")
+		for _, r := range replies {
+			st := "OK"
+			if !r.OK {
+				st = "ERR"
+			}
+			fmt.Printf("\n=== %s (%s · %.1fs) ===\n%s\n", r.Target, st, r.Elapsed.Seconds(), r.Text)
+		}
+		return
+	case "ask":
+		if len(extraPaths) < 2 {
+			fatal("usage: juthi ask <desktop:agy|juthi:agy|juthi:qwen|juthi:opencode> <prompt>")
+		}
+		target := extraPaths[0]
+		q := strings.Join(extraPaths[1:], " ")
+		rep := cluster.AskOne(context.Background(), app, target, q, "plan")
+		fmt.Printf("[%s | ok=%v | %.1fs]\n%s\n", rep.Target, rep.OK, rep.Elapsed.Seconds(), rep.Text)
 		return
 	case "sessions":
 		list, err := session.List()
@@ -608,6 +658,82 @@ func handleKB(app config.Config, args []string) {
 	default:
 		fatal("usage: juthi kb [list|add <folder>|remove <folder>]")
 	}
+}
+
+func handleUpdate(args []string) {
+	buildWin := false
+	for _, a := range args {
+		if a == "--win" || a == "win" {
+			buildWin = true
+		}
+	}
+	if runtime.GOOS == "windows" {
+		fmt.Println("Windows update: pull the latest built juthi.exe from your juthi repo/release into C:\\Users\\juthi\\bin\\juthi.exe (run `juthi update --win` on Linux to cross-build it).")
+		return
+	}
+	repoDir := os.Getenv("JUTHI_REPO_DIR")
+	if repoDir == "" {
+		home, _ := os.UserHomeDir()
+		repoDir = filepath.Join(home, "projects", "juthi")
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "go.mod")); err != nil {
+		fatal("juthi repo not found at %s (set JUTHI_REPO_DIR)", repoDir)
+	}
+	run := func(name string, env []string, cmdArgs ...string) error {
+		c := exec.Command(name, cmdArgs...)
+		c.Dir = repoDir
+		c.Stdout = os.Stdout
+		c.Stderr = os.Stderr
+		if len(env) > 0 {
+			c.Env = append(os.Environ(), env...)
+		}
+		return c.Run()
+	}
+	if _, err := exec.LookPath("git"); err == nil {
+		statusOut, _ := exec.Command("git", "-C", repoDir, "status", "--porcelain").Output()
+		if len(strings.TrimSpace(string(statusOut))) == 0 {
+			fmt.Println("→ git pull --ff-only")
+			if err := run("git", nil, "pull", "--ff-only"); err != nil {
+				fatal("git pull failed: %v", err)
+			}
+		} else {
+			fmt.Println("→ repo has local edits; skipping git pull and rebuilding from working tree")
+		}
+	}
+	fmt.Println("→ go test ./...")
+	if err := run("go", nil, "test", "./...", "-count=1"); err != nil {
+		fatal("tests failed: %v", err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		home, _ := os.UserHomeDir()
+		exe = filepath.Join(home, ".local", "bin", "juthi")
+	}
+	tmp := exe + ".new"
+	fmt.Printf("→ building %s\n", exe)
+	if err := run("go", nil, "build", "-ldflags=-s -w", "-o", tmp, "./cmd/juthi"); err != nil {
+		fatal("build failed: %v", err)
+	}
+	if err := os.Rename(tmp, exe); err != nil {
+		_ = os.Remove(tmp)
+		fatal("install failed: %v", err)
+	}
+	if buildWin {
+		_ = os.MkdirAll(filepath.Join(repoDir, "dist"), 0o755)
+		winOut := filepath.Join(repoDir, "dist", "juthi.exe")
+		fmt.Printf("→ cross-building %s\n", winOut)
+		if err := run("go", []string{"GOOS=windows", "GOARCH=amd64"}, "build", "-ldflags=-s -w", "-o", winOut, "./cmd/juthi"); err != nil {
+			fatal("windows build failed: %v", err)
+		}
+	}
+	fmt.Println("✓ juthi updated cleanly")
+}
+
+func emptyDash(s string) string {
+	if s == "" {
+		return "none"
+	}
+	return s
 }
 
 func fatal(format string, a ...any) {

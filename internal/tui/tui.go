@@ -19,6 +19,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"juthi/internal/client"
+	"juthi/internal/cluster"
 	"juthi/internal/config"
 	"juthi/internal/engine"
 	"juthi/internal/rag"
@@ -99,6 +100,34 @@ type vramMsg string
 
 func vramCmd() tea.Msg { return vramMsg(engine.VRAMUsage()) }
 
+type clusterMsg struct {
+	snap   cluster.Snapshot
+	manual bool
+}
+
+type liveTickMsg struct{}
+
+func liveTickCmd() tea.Cmd {
+	return tea.Tick(5*time.Second, func(time.Time) tea.Msg { return liveTickMsg{} })
+}
+
+func clusterCmd(app config.Config, manual bool) tea.Cmd {
+	return func() tea.Msg { return clusterMsg{snap: cluster.Probe(app), manual: manual} }
+}
+
+type broadcastDoneMsg struct {
+	prompt  string
+	replies []cluster.AgentReply
+}
+
+type planDoneMsg struct {
+	task  string
+	model string
+	plan  string
+	tps   float64
+	err   error
+}
+
 type turnStatusMsg struct {
 	line string
 }
@@ -165,6 +194,8 @@ type Model struct {
 	busy           bool
 	startingEngine bool
 	vram           string
+	clusterSnap    cluster.Snapshot
+	hasCluster     bool
 	showSide       bool
 
 	streamBuf     string
@@ -282,7 +313,7 @@ func (m *Model) appendWelcome() {
 		m.styles.sideKey.Render("Model  ") + m.styles.sideVal.Render(m.cfg.Preset.ID) +
 			m.styles.dim.Render("   Theme ") + m.styles.sideVal.Render(m.styles.theme.Name) +
 			m.styles.dim.Render("   KB ") + m.styles.sideVal.Render(fmt.Sprintf("%d chunks", chunkCount(m.cfg.RagIndex))),
-		m.styles.dim.Render("Tips: /theme <name> · /rag · /model <key> · /guide · /help"),
+		m.styles.dim.Render("Tips: /thinker · /builder · /moe · /plan · /all · /cluster · /theme · /help"),
 	}
 	m.appendPlain(m.styles.welcomeBox.Render(strings.Join(lines, "\n")))
 }
@@ -315,7 +346,7 @@ func (m *Model) rebuildHistory() {
 }
 
 func (m Model) Init() tea.Cmd {
-	cmds := []tea.Cmd{textarea.Blink, m.spin.Tick, vramCmd}
+	cmds := []tea.Cmd{textarea.Blink, m.spin.Tick, vramCmd, clusterCmd(m.cfg.App, false), liveTickCmd()}
 	if m.cfg.Endpoint == "" {
 		appCfg := m.cfg.App
 		preset := m.cfg.Preset
@@ -633,12 +664,73 @@ func (m Model) handleSlash(line string) (Model, tea.Cmd) {
 		return m, tea.Quit
 	case "/help":
 		m.appendPlain(m.styles.dim.Render(
-			"Model:    /model <key>  /think off|low|med|high  /temp <0..2>  /max-tokens <N>  /show-think\n" +
+			"Cluster:  /thinker  /builder  /moe  /plan <task>  /all <prompt>  /ask <agent> <prompt>  /cluster\n" +
+				"Model:    /model <key>  /think off|low|med|high  /temp <0..2>  /max-tokens <N>  /show-think\n" +
 				"Context:  /rag  /ops  /tools  /add <file>  /cd <dir>  /compact  /clear  /panel\n" +
 				"Theme:    /theme " + strings.Join(ThemeNames(), "|") + "\n" +
 				"Sessions: /save [name]  /load <name>  /sessions  /export <file.md>  /copy\n" +
 				"System:   /guide  /index  /search <q>  /yes  /status  /stop  /quit\n" +
 				"Keys:     Ctrl+B panel · Ctrl+R rag · Ctrl+O ops · Ctrl+T think · Ctrl+L clear · ↑/↓ hist · wheel/PgUp/PgDn scroll"))
+	case "/thinker":
+		return m.switchByRole("thinker", m.cfg.App.Cluster.ThinkerModel)
+	case "/builder":
+		return m.switchByRole("builder", m.cfg.App.Cluster.BuilderModel)
+	case "/moe":
+		return m.switchByRole("moe", m.cfg.App.Cluster.MoEModel)
+	case "/cluster":
+		m.appendPlain(m.styles.dim.Render("Probing two-laptop cluster..."))
+		return m, clusterCmd(m.cfg.App, true)
+	case "/plan":
+		task := strings.TrimSpace(strings.TrimPrefix(line, "/plan"))
+		if task == "" {
+			m.appendPlain(m.styles.err.Render("usage: /plan <task>"))
+			return m, nil
+		}
+		p, ok := m.findRolePreset("thinker", m.cfg.App.Cluster.ThinkerModel)
+		if !ok {
+			p = m.cfg.Preset
+		}
+		ep := p.Endpoint
+		if ep == "" {
+			ep = m.cfg.Endpoint
+		}
+		m.busy = true
+		m.appendPlain(m.styles.dim.Render(fmt.Sprintf("Planning with Thinker `%s` (%s)...", p.Key, p.ID)))
+		return m, func() tea.Msg {
+			msgs := []map[string]any{
+				{"role": "system", "content": "You are the Architect/Thinker. Produce a concise numbered implementation plan (max 7 bullets) with exact files/commands. No fluff."},
+				{"role": "user", "content": task},
+			}
+			res, err := client.StreamChat(context.Background(), ep, p.ID, p.Harmony, msgs, nil, false, "none", 600, 0.2, client.Callbacks{})
+			return planDoneMsg{task: task, model: p.ID, plan: res.Content, tps: res.TokPerSec, err: err}
+		}
+	case "/all", "/broadcast":
+		prompt := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(line, "/broadcast"), "/all"))
+		if prompt == "" {
+			m.appendPlain(m.styles.err.Render("usage: /all <prompt>"))
+			return m, nil
+		}
+		m.busy = true
+		appCfg := m.cfg.App
+		m.appendPlain(m.styles.dim.Render("Broadcasting (plan mode) to desktop:agy, juthi:agy, juthi:qwen, juthi:opencode..."))
+		return m, func() tea.Msg {
+			replies := cluster.Broadcast(context.Background(), appCfg, cluster.DefaultTargets(), prompt, "plan")
+			return broadcastDoneMsg{prompt: prompt, replies: replies}
+		}
+	case "/ask":
+		if len(parts) < 3 {
+			m.appendPlain(m.styles.err.Render("usage: /ask <desktop:agy|juthi:agy|juthi:qwen|juthi:opencode> <prompt>"))
+			return m, nil
+		}
+		target := parts[1]
+		prompt := strings.TrimSpace(strings.Join(parts[2:], " "))
+		m.busy = true
+		appCfg := m.cfg.App
+		m.appendPlain(m.styles.dim.Render("Asking " + target + " (plan mode)..."))
+		return m, func() tea.Msg {
+			rep := cluster.AskOne(context.Background(), appCfg, target, prompt, "plan")
+			return broadcastDoneMsg{prompt: prompt, replies: []cluster.AgentReply{rep}}
+		}
 	case "/theme":
 		if len(parts) < 2 {
 			m.appendPlain(m.styles.dim.Render("active theme: " + m.styles.theme.Name + "  (available: " + strings.Join(ThemeNames(), ", ") + ")"))
@@ -931,6 +1023,57 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.vram = string(msg)
 		return m, nil
 
+	case liveTickMsg:
+		return m, tea.Batch(vramCmd, clusterCmd(m.cfg.App, false), liveTickCmd())
+
+	case clusterMsg:
+		s := msg.snap
+		m.clusterSnap = s
+		m.hasCluster = true
+		peerO := "off"
+		if s.PeerOllamaUp {
+			peerO = fmt.Sprintf("up (%dms)", s.PeerOllamaMs)
+		}
+		if msg.manual && !m.startingEngine {
+			m.appendPlain(m.styles.dim.Render(fmt.Sprintf("cluster · %s ollama=%v (act:%s) br=%v | %s ollama=%s (act:%s) br=%v",
+				s.LocalNode, s.LocalOllamaUp, shortPreview(s.LocalActiveModel, 18), s.LocalBridgeUp,
+				s.PeerNode, peerO, shortPreview(s.PeerActiveModel, 18), s.PeerBridgeUp)))
+		}
+		return m, nil
+
+	case planDoneMsg:
+		m.busy = false
+		if msg.err != nil {
+			m.appendPlain(m.styles.err.Render("plan error: " + msg.err.Error()))
+			return m, nil
+		}
+		m.appendPlain("")
+		m.appendPlain(m.styles.metaLine.Render(fmt.Sprintf("  thinker plan · %s (%.1f tok/s)", msg.model, msg.tps)))
+		m.appendMarkdown(msg.plan)
+		m.lastReply = msg.plan
+		m.messages = append(m.messages,
+			map[string]any{"role": "user", "content": msg.task},
+			map[string]any{"role": "assistant", "content": msg.plan},
+		)
+		return m, nil
+
+	case broadcastDoneMsg:
+		m.busy = false
+		m.appendPlain("")
+		m.appendPlain(m.styles.metaLine.Render("  broadcast · " + shortPreview(msg.prompt, 70)))
+		var sb strings.Builder
+		for _, r := range msg.replies {
+			st := "OK"
+			if !r.OK {
+				st = "ERR"
+			}
+			fmt.Fprintf(&sb, "### %s (%s · %.1fs)\n%s\n\n", r.Target, st, r.Elapsed.Seconds(), r.Text)
+		}
+		md := strings.TrimSpace(sb.String())
+		m.appendMarkdown(md)
+		m.lastReply = md
+		return m, nil
+
 	case streamTokenMsg:
 		if msg.reasoning {
 			m.liveThink += msg.text
@@ -1012,8 +1155,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.appendPlain(m.styles.err.Render("error: " + msg.err.Error()))
 		}
+		if m.autoCompact() {
+			m.appendPlain(m.styles.dim.Render("  [auto-compact] trimmed older tool outputs to preserve context headroom"))
+		}
 		m.renderViewport(false)
-		return m, vramCmd
+		return m, tea.Batch(vramCmd, clusterCmd(m.cfg.App, false))
 
 	case engineReadyMsg:
 		wasStarting := m.startingEngine
@@ -1200,6 +1346,30 @@ func (m Model) renderSidebar(h int) string {
 	b = append(b, kv("RAG", fmt.Sprintf("%d chunks", chunkCount(m.cfg.RagIndex))))
 	b = append(b, kv("Sess", shortPreview(m.sessionName, 15)))
 	b = append(b, kv("Theme", th.Name))
+	if m.hasCluster {
+		s := m.clusterSnap
+		dot := func(ok bool) string {
+			if ok {
+				return lipgloss.NewStyle().Foreground(th.Green).Render("●")
+			}
+			return lipgloss.NewStyle().Foreground(th.Red).Render("○")
+		}
+		peerMs := "off"
+		if s.PeerOllamaUp {
+			peerMs = fmt.Sprintf("%dms", s.PeerOllamaMs)
+		}
+		b = append(b, "")
+		b = append(b, st.sideTitle.Render("CLUSTER (5s)"))
+		b = append(b, rule)
+		b = append(b, fmt.Sprintf("%s %s  %s br", dot(s.LocalOllamaUp), shortPreview(s.LocalNode, 7), dot(s.LocalBridgeUp)))
+		if s.LocalActiveModel != "" {
+			b = append(b, st.dim.Render("  "+shortPreview(s.LocalActiveModel, 20)))
+		}
+		b = append(b, fmt.Sprintf("%s %s %s %s br", dot(s.PeerOllamaUp), shortPreview(s.PeerNode, 7), peerMs, dot(s.PeerBridgeUp)))
+		if s.PeerActiveModel != "" {
+			b = append(b, st.dim.Render("  "+shortPreview(s.PeerActiveModel, 20)))
+		}
+	}
 	b = append(b, "")
 	b = append(b, st.sideTitle.Render("KEYS"))
 	b = append(b, rule)
@@ -1225,10 +1395,14 @@ func (m Model) View() string {
 		toolsPill = st.pillOn.Render("TOOLS")
 	}
 
+	modelBadge := shortPreview(m.cfg.Preset.ID, 18)
+	if m.cfg.Preset.Role != "" {
+		modelBadge = strings.ToUpper(m.cfg.Preset.Role) + ":" + shortPreview(m.cfg.Preset.Key, 12)
+	}
 	leftParts := []string{
 		st.badge.Render("juthi"),
 		" ",
-		st.pillSec.Render(shortPreview(m.cfg.Preset.ID, 20)),
+		st.pillSec.Render(modelBadge),
 		" ",
 		st.pill.Render("think:" + m.cfg.Think),
 		" ",
@@ -1283,7 +1457,7 @@ func (m Model) View() string {
 		composer = st.inputBox.Width(max(20, m.width-2)).Render(m.input.View())
 	}
 
-	hints := "Enter send · Alt+Enter newline · ^B side · ^R rag · ^O ops · ^T think · /theme · /help"
+	hints := "Enter send · /thinker /builder /moe /plan /all /cluster · ^B side · ^R rag · /help"
 	if m.busy {
 		hints = "Ctrl+C cancel stream · PgUp/PgDn or wheel to scroll"
 	}
@@ -1378,6 +1552,53 @@ func truncateRunes(s string, maxChars int) string {
 func shortPreview(s string, maxChars int) string {
 	flat := strings.ReplaceAll(s, "\n", " ")
 	return truncateRunes(flat, maxChars)
+}
+
+func (m *Model) findRolePreset(role, preferredKey string) (engine.Preset, bool) {
+	if preferredKey != "" {
+		if p, ok := engine.ParsePreset(m.cfg.App, preferredKey); ok {
+			return p, true
+		}
+	}
+	for _, mc := range m.cfg.App.Models {
+		if strings.EqualFold(mc.Role, role) {
+			return engine.FromConfig(mc), true
+		}
+	}
+	return engine.Preset{}, false
+}
+
+func (m Model) switchByRole(role, preferredKey string) (Model, tea.Cmd) {
+	p, ok := m.findRolePreset(role, preferredKey)
+	if !ok {
+		m.appendPlain(m.styles.err.Render("no `" + role + "` model configured in " + config.Path()))
+		return m, nil
+	}
+	m.busy = true
+	m.appendPlain(m.styles.dim.Render(fmt.Sprintf("Switching to %s -> %s (%s)...", strings.ToUpper(role), p.Key, p.ID)))
+	appCfg := m.cfg.App
+	return m, func() tea.Msg {
+		ep, err := engine.Start(appCfg, p, nil)
+		return engineReadyMsg{preset: p, endpoint: ep, vram: engine.VRAMUsage(), err: err}
+	}
+}
+
+// autoCompact trims bulky older tool results once prompt usage crosses 75% of CTX (goose pattern).
+func (m *Model) autoCompact() bool {
+	if m.cfg.App.ContextWindow <= 0 || m.lastPrompt < (m.cfg.App.ContextWindow*75)/100 {
+		return false
+	}
+	changed := false
+	cutoff := len(m.messages) - 4
+	for i := 1; i < cutoff; i++ {
+		role, _ := m.messages[i]["role"].(string)
+		content, _ := m.messages[i]["content"].(string)
+		if (role == "tool" || strings.HasPrefix(content, "<tool_result")) && len(content) > 400 {
+			m.messages[i]["content"] = content[:240] + "\n...[auto-compacted]"
+			changed = true
+		}
+	}
+	return changed
 }
 
 func chunkCount(idx *rag.Index) int {

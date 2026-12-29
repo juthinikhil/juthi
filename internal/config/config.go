@@ -9,11 +9,25 @@ import (
 type ModelConfig struct {
 	Key          string   `json:"key"`
 	ID           string   `json:"id"`
+	Role         string   `json:"role,omitempty"` // "builder", "thinker", "moe"
 	BlobPath     string   `json:"blob_path"`
 	DefaultThink string   `json:"default_think"`
 	Harmony      bool     `json:"harmony"`
 	Endpoint     string   `json:"endpoint,omitempty"`
 	Args         []string `json:"args"`
+}
+
+type ClusterConfig struct {
+	NodeName       string `json:"node_name,omitempty"`
+	PeerName       string `json:"peer_name,omitempty"`
+	PeerOllamaURL  string `json:"peer_ollama_url,omitempty"`
+	LocalBridgeURL string `json:"local_bridge_url,omitempty"`
+	PeerBridgeURL  string `json:"peer_bridge_url,omitempty"`
+	LocalTokenFile string `json:"local_token_file,omitempty"`
+	PeerTokenFile  string `json:"peer_token_file,omitempty"`
+	ThinkerModel   string `json:"thinker_model,omitempty"`
+	BuilderModel   string `json:"builder_model,omitempty"`
+	MoEModel       string `json:"moe_model,omitempty"`
 }
 
 type Config struct {
@@ -32,6 +46,7 @@ type Config struct {
 	RagPaths        []string      `json:"rag_paths"`
 	IncludeTopSh    bool          `json:"include_top_sh"`
 	RouterBackupDir string        `json:"router_backup_dir"`
+	Cluster         ClusterConfig `json:"cluster,omitempty"`
 	Models          []ModelConfig `json:"models"`
 }
 

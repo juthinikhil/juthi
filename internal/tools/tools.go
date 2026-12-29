@@ -7,10 +7,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 
 	"juthi/internal/rag"
 )
+
+var ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
 
 func Schemas() []map[string]any {
 	return []map[string]any{
@@ -65,7 +69,7 @@ func Schemas() []map[string]any {
 			"type": "function",
 			"function": map[string]any{
 				"name":        "bash",
-				"description": "Run a shell command in the current directory.",
+				"description": "Run a shell command in the current directory (bash on Linux/macOS, PowerShell on Windows).",
 				"parameters": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -91,6 +95,13 @@ func Schemas() []map[string]any {
 			},
 		},
 	}
+}
+
+func shellCmd(cmdStr string) *exec.Cmd {
+	if runtime.GOOS == "windows" {
+		return exec.Command("powershell.exe", "-NoProfile", "-Command", cmdStr)
+	}
+	return exec.Command("bash", "-c", cmdStr)
 }
 
 func Execute(name, argsJSON string, ragIdx *rag.Index) string {
@@ -144,7 +155,7 @@ func Execute(name, argsJSON string, ragIdx *rag.Index) string {
 		for i := start; i < end; i++ {
 			fmt.Fprintf(&sb, "%d: %s\n", i+1, lines[i])
 		}
-		return truncate(sb.String(), 16000)
+		return truncate(sb.String(), 12000)
 
 	case "write_file":
 		path, content := str("path"), str("content")
@@ -189,7 +200,7 @@ func Execute(name, argsJSON string, ragIdx *rag.Index) string {
 		if cmdStr == "" {
 			return "error: missing command"
 		}
-		cmd := exec.Command("bash", "-c", cmdStr)
+		cmd := shellCmd(cmdStr)
 		var out, errBuf bytes.Buffer
 		cmd.Stdout = &out
 		cmd.Stderr = &errBuf
@@ -202,11 +213,11 @@ func Execute(name, argsJSON string, ragIdx *rag.Index) string {
 				return fmt.Sprintf("error executing command: %v", err)
 			}
 		}
-		res := fmt.Sprintf("exit=%d\n%s", code, out.String())
+		res := fmt.Sprintf("exit=%d\n%s", code, compactOutput(out.String(), 6000))
 		if errBuf.Len() > 0 {
-			res += "\nstderr:\n" + errBuf.String()
+			res += "\nstderr:\n" + compactOutput(errBuf.String(), 2000)
 		}
-		return truncate(res, 16000)
+		return truncate(res, 8500)
 
 	case "search_kb":
 		query := str("query")
@@ -225,11 +236,59 @@ func Execute(name, argsJSON string, ragIdx *rag.Index) string {
 			}
 			idx = loaded
 		}
-		return truncate(rag.FormatHits(idx.Search(query, topK)), 8000)
+		return truncate(rag.FormatHits(idx.Search(query, topK)), 6000)
 
 	default:
 		return fmt.Sprintf("error: unknown tool `%s`. Use ONLY: read_file, write_file, edit_file, bash, search_kb", name)
 	}
+}
+
+// compactOutput applies RTK-style compression to shell outputs for low-context local LLMs:
+// strips ANSI escape codes, collapses runs of blank lines & identical repeats, and preserves
+// head + tail when total size exceeds maxBytes.
+func compactOutput(raw string, maxBytes int) string {
+	clean := ansiRE.ReplaceAllString(strings.ReplaceAll(raw, "\r\n", "\n"), "")
+	lines := strings.Split(clean, "\n")
+	out := make([]string, 0, len(lines))
+	prev := ""
+	dup := 0
+	blank := false
+	flushDup := func() {
+		if dup > 0 {
+			out = append(out, fmt.Sprintf("... [repeated %d more time(s)]", dup))
+			dup = 0
+		}
+	}
+	for _, ln := range lines {
+		t := strings.TrimRight(ln, " \t")
+		if t == "" {
+			flushDup()
+			if blank {
+				continue
+			}
+			blank = true
+			out = append(out, "")
+			prev = ""
+			continue
+		}
+		blank = false
+		if t == prev {
+			dup++
+			continue
+		}
+		flushDup()
+		out = append(out, t)
+		prev = t
+	}
+	flushDup()
+	joined := strings.Join(out, "\n")
+	if len(joined) <= maxBytes {
+		return joined
+	}
+	headLen := maxBytes * 60 / 100
+	tailLen := maxBytes * 30 / 100
+	omitted := len(joined) - headLen - tailLen
+	return fmt.Sprintf("%s\n... [compact: omitted %d bytes] ...\n%s", joined[:headLen], omitted, joined[len(joined)-tailLen:])
 }
 
 func truncate(s string, maxBytes int) string {
