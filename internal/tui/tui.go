@@ -1361,6 +1361,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.autoCompact() {
 			m.appendEntry(historyEntry{kind: "note", text: "auto-compact: trimmed older tool outputs"})
 		}
+		if len(m.messages) > 1 {
+			saveTarget := m.sessionName
+			if saveTarget == "" || saveTarget == "unsaved" {
+				saveTarget = "last"
+			}
+			_, _ = session.Save(saveTarget, m.cfg.Preset.ID, m.messages)
+		}
 		m.renderViewport(false)
 		return m, tea.Batch(vramCmd, clusterCmd(m.cfg.App, false))
 
@@ -2081,7 +2088,8 @@ func runPairLoop(
 	// Step 1: Thinker plans cleanly (no tools, tight build brief)
 	ch <- streamEvent{kind: "phase", role: "thinker", label: thinker.Key, text: fmt.Sprintf("Thinker (%s) planning", thinker.Key)}
 	thinkSys := "You are the Thinker/Architect paired with a Builder agent that has read_file, write_file, edit_file, bash, search_kb. " +
-		"Produce a tight actionable build brief (max 8 short lines): exact goal, files/edits or commands, and one quick verification check. No fluff."
+		"Produce a tight actionable build brief (max 8 short lines): exact goal, files/edits or commands, and one quick verification check. " +
+		"Never tell Builder to read bearer token files or use self-matching pkill -f patterns. No fluff."
 	if !cfg.UseTools {
 		thinkSys = "You are the Thinker paired with a Builder agent (tools disabled). Produce a concise structured plan (max 5 short lines). No fluff."
 	}
@@ -2111,7 +2119,10 @@ func runPairLoop(
 
 	buildInput := promptText
 	if strings.TrimSpace(planRes.Content) != "" {
-		buildInput = fmt.Sprintf("%s\n\n<thinker_plan model=\"%s\">\n%s\n</thinker_plan>\nExecute the plan concisely using tools if needed, then verify.", promptText, thinker.Key, strings.TrimSpace(planRes.Content))
+		buildInput = fmt.Sprintf(
+			"%s\n\n<thinker_plan model=\"%s\">\n%s\n</thinker_plan>\nRules: never read/print bearer token files into context (reference paths in code only); use Authorization: Bearer headers and JSON-RPC POST for MCP; never use self-matching pkill -f. Execute cleanly using tools if needed and verify.",
+			promptText, thinker.Key, strings.TrimSpace(planRes.Content),
+		)
 	}
 	workMsgs[len(workMsgs)-1] = map[string]any{"role": "user", "content": buildInput}
 
@@ -2212,8 +2223,8 @@ func runPairLoop(
 		// Step 3: Thinker reviews the executed tool trace + Builder reply
 		ch <- streamEvent{kind: "phase", role: "review", label: thinker.Key, text: fmt.Sprintf("Thinker (%s) reviewing", thinker.Key)}
 		reviewMsgs := []map[string]any{
-			{"role": "system", "content": "You are the Thinker reviewing a Builder's execution. Reply strictly with either `DONE: <1-line confirmation>` if the request succeeded, or `FIX: <concise exact build command/edit>` if something failed or is missing."},
-			{"role": "user", "content": fmt.Sprintf("Original request: %s\n\nTool trace:\n%s\n\nBuilder summary:\n%s", userText, shortPreview(toolTrace.String(), 1800), shortPreview(finalBuilderReply, 800))},
+			{"role": "system", "content": "You are the strict Thinker reviewer. Inspect the ACTUAL tool trace (do not trust claims alone). Reply with `DONE: <1-line confirmation>` ONLY if the tool trace proves every requested file was created/edited AND verified cleanly (no truncation, no failed exit codes). If any requested write_file/edit_file or verification is missing or failed, reply `FIX: <exact tool action to run>`."},
+			{"role": "user", "content": fmt.Sprintf("Original request: %s\n\nTool trace:\n%s\n\nBuilder summary:\n%s", userText, shortPreview(toolTrace.String(), 2400), shortPreview(finalBuilderReply, 800))},
 		}
 		revRes, err := client.StreamChat(
 			ctx, thinker.Endpoint, thinker.ID, thinker.Harmony,

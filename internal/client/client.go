@@ -303,8 +303,12 @@ func StreamChat(
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		drainBody(resp.Body)
-		return Result{}, fmt.Errorf("HTTP %d from llama-server", resp.StatusCode)
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 240))
+		msg := strings.TrimSpace(string(errBody))
+		if msg != "" {
+			return Result{}, fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, endpoint, msg)
+		}
+		return Result{}, fmt.Errorf("HTTP %d from %s", resp.StatusCode, endpoint)
 	}
 
 	var res Result

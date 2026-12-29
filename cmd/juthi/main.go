@@ -523,7 +523,7 @@ func runOneShot(cfg tui.Config, prompt string, saveName string) {
 			if maxRounds <= 0 {
 				maxRounds = 2
 			}
-			thinkSys := "You are the Thinker/Architect paired with a Builder agent that has read_file, write_file, edit_file, bash, search_kb. Emit a tight actionable build brief (max 8 lines): goal, files/commands, and verification check."
+			thinkSys := "You are the Thinker/Architect paired with a Builder agent that has read_file, write_file, edit_file, bash, search_kb. Emit a tight actionable build brief (max 8 lines): goal, files/commands, and verification check. Never tell Builder to read bearer token files or use self-matching pkill -f patterns."
 			if !cfg.UseTools {
 				thinkSys = "You are the Thinker paired with a Builder agent (tools disabled). Produce a concise structured plan (max 5 short lines). No fluff."
 			}
@@ -546,7 +546,7 @@ func runOneShot(cfg tui.Config, prompt string, saveName string) {
 					thinkRes.Elapsed.Seconds(), thinkRes.TokPerSec, bp.Key, bp.ID)
 				msgs[len(msgs)-1] = map[string]any{
 					"role":    "user",
-					"content": fmt.Sprintf("%s\n\n<thinker_plan model=\"%s\">\n%s\n</thinker_plan>\nExecute cleanly using tools if needed and verify.", userText, tp.Key, planText),
+					"content": fmt.Sprintf("%s\n\n<thinker_plan model=\"%s\">\n%s\n</thinker_plan>\nRules: never read/print bearer token files into context (reference paths in code only); use Authorization: Bearer headers and JSON-RPC POST for MCP; never use self-matching pkill -f. Execute cleanly using tools if needed and verify.", userText, tp.Key, planText),
 				}
 			}
 			cfg.Endpoint = bp.Endpoint
@@ -678,8 +678,8 @@ func runOneShot(cfg tui.Config, prompt string, saveName string) {
 		}
 		fmt.Fprintf(os.Stderr, "\x1b[35m[review: %s (%s)]\x1b[0m\n", pairThinker.Key, pairThinker.ID)
 		trace := toolTrace.String()
-		if len(trace) > 1800 {
-			trace = trace[:1800]
+		if len(trace) > 2400 {
+			trace = trace[:2400]
 		}
 		replyPreview := finalReply
 		if len(replyPreview) > 800 {
@@ -688,7 +688,7 @@ func runOneShot(cfg tui.Config, prompt string, saveName string) {
 		revRes, err := client.StreamChat(
 			context.Background(), pairThinker.Endpoint, pairThinker.ID, pairThinker.Harmony,
 			[]map[string]any{
-				{"role": "system", "content": "You are the Thinker reviewing a Builder's execution. Reply strictly with either `DONE: <1-line confirmation>` if the request succeeded, or `FIX: <concise exact build command/edit>` if something failed or is missing."},
+				{"role": "system", "content": "You are the strict Thinker reviewer. Inspect the ACTUAL tool trace (do not trust claims alone). Reply with `DONE: <1-line confirmation>` ONLY if the tool trace proves every requested file was created/edited AND verified cleanly (no truncation, no failed exit codes). If any requested write_file/edit_file or verification is missing or failed, reply `FIX: <exact tool action to run>`."},
 				{"role": "user", "content": fmt.Sprintf("Original request: %s\n\nTool trace:\n%s\n\nBuilder summary:\n%s", prompt, trace, replyPreview)},
 			},
 			nil, false, "none", 220, 0.1,
@@ -709,10 +709,12 @@ func runOneShot(cfg tui.Config, prompt string, saveName string) {
 			"content": fmt.Sprintf("<thinker_fix>\n%s\n</thinker_fix>\nApply this targeted fix now and verify.", detail),
 		})
 	}
-	if saveName != "" {
-		if p, err := session.Save(saveName, cfg.Preset.ID, msgs); err == nil {
-			fmt.Fprintf(os.Stderr, "\x1b[2m[saved session -> %s]\x1b[0m\n", p)
-		}
+	targetSave := saveName
+	if targetSave == "" {
+		targetSave = "last"
+	}
+	if p, err := session.Save(targetSave, cfg.Preset.ID, msgs); err == nil && saveName != "" {
+		fmt.Fprintf(os.Stderr, "\x1b[2m[saved session -> %s]\x1b[0m\n", p)
 	}
 }
 
