@@ -128,3 +128,23 @@ func TestAsyncStartupState(t *testing.T) {
 		t.Fatalf("expected engineReadyMsg to transition out of starting state")
 	}
 }
+
+func TestParseReviewVerdict(t *testing.T) {
+	cases := []struct {
+		in      string
+		verdict string
+		detail  string
+	}{
+		{"FIX: rerun python3 /tmp/a.py", "fix", "rerun python3 /tmp/a.py"},
+		{"  fix: edit line 10  ", "fix", "edit line 10"},
+		{"DONE: smoke check returned 4", "done", "smoke check returned 4"},
+		{"done: all good", "done", "all good"},
+		{"Looks completely fine.", "done", "Looks completely fine."},
+	}
+	for _, tc := range cases {
+		v, d := ParseReviewVerdict(tc.in)
+		if v != tc.verdict || d != tc.detail {
+			t.Fatalf("ParseReviewVerdict(%q) = (%q, %q), want (%q, %q)", tc.in, v, d, tc.verdict, tc.detail)
+		}
+	}
+}

@@ -28,6 +28,8 @@ type ClusterConfig struct {
 	ThinkerModel   string `json:"thinker_model,omitempty"`
 	BuilderModel   string `json:"builder_model,omitempty"`
 	MoEModel       string `json:"moe_model,omitempty"`
+	PairMode       bool   `json:"pair_mode,omitempty"`
+	PairMaxRounds  int    `json:"pair_max_rounds,omitempty"`
 }
 
 type Config struct {

@@ -63,6 +63,8 @@ Flags:
   --max-tokens N                Max output tokens (default: 2048)
   --system "prompt"             Custom system prompt override
   --rag                         Auto-inject top 3 RAG chunks
+  --pair                        Auto Thinker→Builder collaboration on every prompt
+  --swap                        Enable pair mode with Thinker & Builder swapped
   --ops                         Include ops_context from config.json
   -f, --file <path>             Attach file into prompt (one-shot or TUI)
   --no-tools                    Disable tool calls
@@ -82,6 +84,10 @@ func main() {
 	thinkOverride := ""
 	ops := false
 	useRAG := false
+	pairMode := app.Cluster.PairMode
+	pairThinker := app.Cluster.ThinkerModel
+	pairBuilder := app.Cluster.BuilderModel
+	swapPair := false
 	useTools := true
 	showThink := false
 	autoYes := false
@@ -199,6 +205,13 @@ func main() {
 			ops = true
 		case "--rag":
 			useRAG = true
+		case "--pair":
+			pairMode = true
+		case "--no-pair":
+			pairMode = false
+		case "--swap":
+			pairMode = true
+			swapPair = true
 		case "--no-tools":
 			useTools = false
 		case "--show-think":
@@ -428,12 +441,19 @@ func main() {
 		}
 	}
 
+	if swapPair {
+		pairThinker, pairBuilder = pairBuilder, pairThinker
+	}
 	cfg := tui.Config{
 		App:            app,
 		Preset:         preset,
 		Think:          think,
 		Ops:            ops,
 		RAG:            useRAG,
+		Pair:           pairMode,
+		PairThinkerKey: pairThinker,
+		PairBuilderKey: pairBuilder,
+		PairMaxRounds:  app.Cluster.PairMaxRounds,
 		UseTools:       useTools,
 		ShowThinking:   showThink,
 		AutoYes:        autoYes,
@@ -488,88 +508,210 @@ func runOneShot(cfg tui.Config, prompt string, saveName string) {
 	schemas := tools.Schemas()
 	reader := bufio.NewReader(os.Stdin)
 
-	for step := 0; step < 12; step++ {
-		inThink := false
-		printed := false
-		res, err := client.StreamChat(
-			context.Background(),
-			cfg.Endpoint,
-			cfg.Preset.ID,
-			cfg.Preset.Harmony,
-			msgs,
-			schemas,
-			cfg.UseTools,
-			cfg.Think,
-			cfg.MaxTokens,
-			cfg.Temperature,
-			client.Callbacks{
-				OnReasoning: func(t string) {
-					if cfg.ShowThinking {
-						if !inThink {
-							fmt.Print("\x1b[2m[think] ")
-							inThink = true
-						}
-						fmt.Print(t)
-					}
+	// One-shot Thinker→Builder→Review pair collaboration when --pair / pair_mode is active
+	var pairThinker engine.Preset
+	pairActive := false
+	maxRounds := 1
+	planText := ""
+	if cfg.Pair {
+		tp, ok1 := engine.ParsePreset(cfg.App, cfg.PairThinkerKey)
+		bp, ok2 := engine.ParsePreset(cfg.App, cfg.PairBuilderKey)
+		if ok1 && ok2 && tp.Endpoint != "" && bp.Endpoint != "" && tp.Key != bp.Key {
+			pairThinker = tp
+			pairActive = true
+			maxRounds = cfg.PairMaxRounds
+			if maxRounds <= 0 {
+				maxRounds = 2
+			}
+			thinkSys := "You are the Thinker/Architect paired with a Builder agent that has read_file, write_file, edit_file, bash, search_kb. Emit a tight actionable build brief (max 8 lines): goal, files/commands, and verification check."
+			if !cfg.UseTools {
+				thinkSys = "You are the Thinker paired with a Builder agent (tools disabled). Produce a concise structured plan (max 5 short lines). No fluff."
+			}
+			fmt.Fprintf(os.Stderr, "\x1b[35m[thinker: %s (%s)]\x1b[0m\n", tp.Key, tp.ID)
+			thinkRes, err := client.StreamChat(
+				context.Background(), tp.Endpoint, tp.ID, tp.Harmony,
+				[]map[string]any{
+					{"role": "system", "content": thinkSys},
+					{"role": "user", "content": userText},
 				},
-				OnContent: func(t string) {
-					if inThink {
-						fmt.Print("\x1b[0m\n")
-						inThink = false
-					}
-					fmt.Print(t)
-					printed = true
-				},
-			},
-		)
-		if inThink {
-			fmt.Print("\x1b[0m\n")
-		} else if printed {
+				nil, false, "none", 450, 0.2,
+				client.Callbacks{OnContent: func(t string) { fmt.Print(t) }},
+			)
 			fmt.Println()
-		}
-		if err != nil {
-			fatal("%v", err)
-		}
-		fmt.Fprintf(os.Stderr, "\x1b[2m[%.2fs | %.1f tok/s | in=%d out=%d]\x1b[0m\n",
-			res.Elapsed.Seconds(), res.TokPerSec, res.PromptTokens, res.OutputTokens)
-		if len(res.ToolCalls) == 0 {
-			msgs = append(msgs, map[string]any{"role": "assistant", "content": res.Content})
-			if saveName != "" {
-				if p, err := session.Save(saveName, cfg.Preset.ID, msgs); err == nil {
-					fmt.Fprintf(os.Stderr, "\x1b[2m[saved session -> %s]\x1b[0m\n", p)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "\x1b[33m[thinker unavailable: %v — running builder directly]\x1b[0m\n", err)
+			} else {
+				planText = strings.TrimSpace(thinkRes.Content)
+				fmt.Fprintf(os.Stderr, "\x1b[2m[thinker %.2fs | %.1f tok/s]\x1b[0m\n\x1b[36m[builder: %s (%s)]\x1b[0m\n",
+					thinkRes.Elapsed.Seconds(), thinkRes.TokPerSec, bp.Key, bp.ID)
+				msgs[len(msgs)-1] = map[string]any{
+					"role":    "user",
+					"content": fmt.Sprintf("%s\n\n<thinker_plan model=\"%s\">\n%s\n</thinker_plan>\nExecute cleanly using tools if needed and verify.", userText, tp.Key, planText),
 				}
 			}
-			return
+			cfg.Endpoint = bp.Endpoint
+			cfg.Preset = bp
+			cfg.Think = "none"
 		}
-		for _, tc := range res.ToolCalls {
-			fmt.Fprintf(os.Stderr, "\x1b[36m→ %s(%s)\x1b[0m\n", tc.Name, tc.Arguments)
-			out := ""
-			if tc.Name == "bash" && !cfg.AutoYes {
-				var parsed struct {
-					Command string `json:"command"`
+	}
+
+	var toolTrace strings.Builder
+	usedTools := false
+	finalReply := ""
+
+	for round := 1; round <= maxRounds; round++ {
+		if pairActive && maxRounds > 1 {
+			fmt.Fprintf(os.Stderr, "\x1b[2m[builder round %d/%d]\x1b[0m\n", round, maxRounds)
+		}
+		roundDone := false
+		for step := 0; step < 12; step++ {
+			inThink := false
+			printed := false
+			res, err := client.StreamChat(
+				context.Background(),
+				cfg.Endpoint,
+				cfg.Preset.ID,
+				cfg.Preset.Harmony,
+				msgs,
+				schemas,
+				cfg.UseTools,
+				cfg.Think,
+				cfg.MaxTokens,
+				cfg.Temperature,
+				client.Callbacks{
+					OnReasoning: func(t string) {
+						if cfg.ShowThinking {
+							if !inThink {
+								fmt.Print("\x1b[2m[think] ")
+								inThink = true
+							}
+							fmt.Print(t)
+						}
+					},
+					OnContent: func(t string) {
+						if inThink {
+							fmt.Print("\x1b[0m\n")
+							inThink = false
+						}
+						fmt.Print(t)
+						printed = true
+					},
+				},
+			)
+			if inThink {
+				fmt.Print("\x1b[0m\n")
+			} else if printed {
+				fmt.Println()
+			}
+			if err != nil {
+				fatal("%v", err)
+			}
+			fmt.Fprintf(os.Stderr, "\x1b[2m[%.2fs | %.1f tok/s | in=%d out=%d]\x1b[0m\n",
+				res.Elapsed.Seconds(), res.TokPerSec, res.PromptTokens, res.OutputTokens)
+			if len(res.ToolCalls) == 0 {
+				finalReply = res.Content
+				msgs = append(msgs, map[string]any{"role": "assistant", "content": res.Content})
+				roundDone = true
+				break
+			}
+			usedTools = true
+			if cfg.Preset.Harmony {
+				assistantText := res.Content
+				if assistantText == "" {
+					var sb strings.Builder
+					for _, tc := range res.ToolCalls {
+						fmt.Fprintf(&sb, "calling %s(%s)\n", tc.Name, tc.Arguments)
+					}
+					assistantText = sb.String()
 				}
-				_ = json.Unmarshal([]byte(tc.Arguments), &parsed)
-				fmt.Fprintf(os.Stderr, "\x1b[33mrun bash: `%s`? [y/N] \x1b[0m", parsed.Command)
-				ans, _ := reader.ReadString('\n')
-				ans = strings.ToLower(strings.TrimSpace(ans))
-				if ans != "y" && ans != "yes" {
-					out = "cancelled by user"
+				msgs = append(msgs, map[string]any{"role": "assistant", "content": assistantText})
+			} else {
+				var tcJSON []map[string]any
+				for _, tc := range res.ToolCalls {
+					tcJSON = append(tcJSON, map[string]any{
+						"id":   tc.ID,
+						"type": "function",
+						"function": map[string]any{
+							"name":      tc.Name,
+							"arguments": tc.Arguments,
+						},
+					})
+				}
+				var cVal any = res.Content
+				if res.Content == "" {
+					cVal = nil
+				}
+				msgs = append(msgs, map[string]any{"role": "assistant", "content": cVal, "tool_calls": tcJSON})
+			}
+			for _, tc := range res.ToolCalls {
+				fmt.Fprintf(os.Stderr, "\x1b[36m→ %s(%s)\x1b[0m\n", tc.Name, tc.Arguments)
+				out := ""
+				if tc.Name == "bash" && !cfg.AutoYes {
+					var parsed struct {
+						Command string `json:"command"`
+					}
+					_ = json.Unmarshal([]byte(tc.Arguments), &parsed)
+					fmt.Fprintf(os.Stderr, "\x1b[33mrun bash: `%s`? [y/N] \x1b[0m", parsed.Command)
+					ans, _ := reader.ReadString('\n')
+					ans = strings.ToLower(strings.TrimSpace(ans))
+					if ans != "y" && ans != "yes" {
+						out = "cancelled by user"
+					} else {
+						out = tools.Execute(tc.Name, tc.Arguments, cfg.RagIndex)
+					}
 				} else {
 					out = tools.Execute(tc.Name, tc.Arguments, cfg.RagIndex)
 				}
-			} else {
-				out = tools.Execute(tc.Name, tc.Arguments, cfg.RagIndex)
+				fmt.Fprintf(&toolTrace, "%s(%s) => %s\n", tc.Name, tc.Arguments, out)
+				if cfg.Preset.Harmony {
+					msgs = append(msgs, map[string]any{
+						"role":    "user",
+						"content": fmt.Sprintf("<tool_result name=\"%s\">\n%s\n</tool_result>", tc.Name, out),
+					})
+				} else {
+					msgs = append(msgs, map[string]any{"role": "tool", "tool_call_id": tc.ID, "content": out})
+				}
 			}
-			if cfg.Preset.Harmony {
-				msgs = append(msgs, map[string]any{"role": "assistant", "content": res.Content})
-				msgs = append(msgs, map[string]any{
-					"role":    "user",
-					"content": fmt.Sprintf("<tool_result name=\"%s\">\n%s\n</tool_result>", tc.Name, out),
-				})
-			} else {
-				msgs = append(msgs, map[string]any{"role": "assistant", "content": res.Content})
-				msgs = append(msgs, map[string]any{"role": "tool", "tool_call_id": tc.ID, "content": out})
-			}
+		}
+		if !roundDone || !pairActive || !usedTools || round >= maxRounds || planText == "" {
+			break
+		}
+		fmt.Fprintf(os.Stderr, "\x1b[35m[review: %s (%s)]\x1b[0m\n", pairThinker.Key, pairThinker.ID)
+		trace := toolTrace.String()
+		if len(trace) > 1800 {
+			trace = trace[:1800]
+		}
+		replyPreview := finalReply
+		if len(replyPreview) > 800 {
+			replyPreview = replyPreview[:800]
+		}
+		revRes, err := client.StreamChat(
+			context.Background(), pairThinker.Endpoint, pairThinker.ID, pairThinker.Harmony,
+			[]map[string]any{
+				{"role": "system", "content": "You are the Thinker reviewing a Builder's execution. Reply strictly with either `DONE: <1-line confirmation>` if the request succeeded, or `FIX: <concise exact build command/edit>` if something failed or is missing."},
+				{"role": "user", "content": fmt.Sprintf("Original request: %s\n\nTool trace:\n%s\n\nBuilder summary:\n%s", prompt, trace, replyPreview)},
+			},
+			nil, false, "none", 220, 0.1,
+			client.Callbacks{OnContent: func(t string) { fmt.Print(t) }},
+		)
+		fmt.Println()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "\x1b[33m[review unavailable: %v]\x1b[0m\n", err)
+			break
+		}
+		fmt.Fprintf(os.Stderr, "\x1b[2m[review %.2fs | %.1f tok/s]\x1b[0m\n", revRes.Elapsed.Seconds(), revRes.TokPerSec)
+		verdict, detail := tui.ParseReviewVerdict(revRes.Content)
+		if verdict != "fix" || detail == "" {
+			break
+		}
+		msgs = append(msgs, map[string]any{
+			"role":    "user",
+			"content": fmt.Sprintf("<thinker_fix>\n%s\n</thinker_fix>\nApply this targeted fix now and verify.", detail),
+		})
+	}
+	if saveName != "" {
+		if p, err := session.Save(saveName, cfg.Preset.ID, msgs); err == nil {
+			fmt.Fprintf(os.Stderr, "\x1b[2m[saved session -> %s]\x1b[0m\n", p)
 		}
 	}
 }

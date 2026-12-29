@@ -32,8 +32,12 @@ type Config struct {
 	Preset       engine.Preset
 	Think        string
 	Ops          bool
-	RAG          bool
-	UseTools     bool
+	RAG            bool
+	Pair           bool
+	PairThinkerKey string
+	PairBuilderKey string
+	PairMaxRounds  int
+	UseTools       bool
 	ShowThinking bool
 	AutoYes      bool
 	MaxTokens    int
@@ -249,6 +253,15 @@ func New(cfg Config) Model {
 		{"role": "system", "content": BuildSystem(cfg)},
 	}
 
+	if cfg.PairMaxRounds <= 0 {
+		cfg.PairMaxRounds = 2
+	}
+	if cfg.PairThinkerKey == "" {
+		cfg.PairThinkerKey = cfg.App.Cluster.ThinkerModel
+	}
+	if cfg.PairBuilderKey == "" {
+		cfg.PairBuilderKey = cfg.App.Cluster.BuilderModel
+	}
 	cwd, _ := os.Getwd()
 	m := Model{
 		cfg:            cfg,
@@ -309,11 +322,11 @@ func (m *Model) applyTheme(name string, persist bool) (string, error) {
 
 func (m *Model) appendWelcome() {
 	lines := []string{
-		m.styles.botLabel.Render("juthi") + m.styles.dim.Render(" · local AI console"),
+		m.styles.botLabel.Render("juthi") + m.styles.dim.Render(" · dual-laptop AI console"),
 		m.styles.sideKey.Render("Model  ") + m.styles.sideVal.Render(m.cfg.Preset.ID) +
-			m.styles.dim.Render("   Theme ") + m.styles.sideVal.Render(m.styles.theme.Name) +
+			m.styles.dim.Render("   Pair ") + m.styles.sideVal.Render(pairLabel(m.cfg)) +
 			m.styles.dim.Render("   KB ") + m.styles.sideVal.Render(fmt.Sprintf("%d chunks", chunkCount(m.cfg.RagIndex))),
-		m.styles.dim.Render("Tips: /thinker · /builder · /moe · /plan · /all · /cluster · /theme · /help"),
+		m.styles.dim.Render("Tips: /pair · /swap · /pair <thinker> <builder> · /all · /cluster · ^P pair · /help"),
 	}
 	m.appendPlain(m.styles.welcomeBox.Render(strings.Join(lines, "\n")))
 }
@@ -547,8 +560,16 @@ func (m *Model) startTurn(userText string) tea.Cmd {
 		msgs[len(msgs)-1] = map[string]any{"role": "user", "content": promptText}
 	}
 
+	thinkerP, hasThinker := m.findRolePreset("thinker", cfg.PairThinkerKey)
+	builderP, hasBuilder := m.findRolePreset("builder", cfg.PairBuilderKey)
+	usePair := cfg.Pair && hasThinker && hasBuilder && thinkerP.Endpoint != "" && builderP.Endpoint != "" && thinkerP.Key != builderP.Key
+
 	go func() {
 		defer close(ch)
+		if usePair {
+			runPairLoop(ctx, ch, cfg, thinkerP, builderP, userText, promptText, msgs)
+			return
+		}
 		schemas := tools.Schemas()
 		for step := 0; step < 12; step++ {
 			res, err := client.StreamChat(
@@ -664,13 +685,34 @@ func (m Model) handleSlash(line string) (Model, tea.Cmd) {
 		return m, tea.Quit
 	case "/help":
 		m.appendPlain(m.styles.dim.Render(
-			"Cluster:  /thinker  /builder  /moe  /plan <task>  /all <prompt>  /ask <agent> <prompt>  /cluster\n" +
+			"Pair:     /pair [thinker builder]  /swap (flip Thinker⇄Builder)  ^P toggle pair\n" +
+				"Cluster:  /thinker  /builder  /moe  /plan <task>  /all <prompt>  /ask <agent> <prompt>  /cluster\n" +
 				"Model:    /model <key>  /think off|low|med|high  /temp <0..2>  /max-tokens <N>  /show-think\n" +
 				"Context:  /rag  /ops  /tools  /add <file>  /cd <dir>  /compact  /clear  /panel\n" +
 				"Theme:    /theme " + strings.Join(ThemeNames(), "|") + "\n" +
 				"Sessions: /save [name]  /load <name>  /sessions  /export <file.md>  /copy\n" +
 				"System:   /guide  /index  /search <q>  /yes  /status  /stop  /quit\n" +
-				"Keys:     Ctrl+B panel · Ctrl+R rag · Ctrl+O ops · Ctrl+T think · Ctrl+L clear · ↑/↓ hist · wheel/PgUp/PgDn scroll"))
+				"Keys:     ^P pair · ^B panel · ^R rag · ^O ops · ^T think · ^L clear · ↑/↓ hist · wheel/PgUp/PgDn"))
+	case "/pair":
+		if len(parts) >= 3 {
+			tp, ok1 := engine.ParsePreset(m.cfg.App, parts[1])
+			bp, ok2 := engine.ParsePreset(m.cfg.App, parts[2])
+			if !ok1 || !ok2 {
+				m.appendPlain(m.styles.err.Render("usage: /pair <thinker_key> <builder_key>"))
+				return m, nil
+			}
+			m.cfg.PairThinkerKey = tp.Key
+			m.cfg.PairBuilderKey = bp.Key
+			m.cfg.Pair = true
+			m.appendPlain(m.styles.dim.Render(fmt.Sprintf("pair ON: Thinker=%s (%s) ⇄ Builder=%s (%s)", tp.Key, tp.ID, bp.Key, bp.ID)))
+			return m, nil
+		}
+		m.cfg.Pair = !m.cfg.Pair
+		m.appendPlain(m.styles.dim.Render(fmt.Sprintf("pair mode: %v (%s)", m.cfg.Pair, pairLabel(m.cfg))))
+	case "/swap":
+		m.cfg.PairThinkerKey, m.cfg.PairBuilderKey = m.cfg.PairBuilderKey, m.cfg.PairThinkerKey
+		m.cfg.Pair = true
+		m.appendPlain(m.styles.dim.Render(fmt.Sprintf("swapped! Thinker=%s ⇄ Builder=%s", m.cfg.PairThinkerKey, m.cfg.PairBuilderKey)))
 	case "/thinker":
 		return m.switchByRole("thinker", m.cfg.App.Cluster.ThinkerModel)
 	case "/builder":
@@ -1227,6 +1269,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			return m, tea.Quit
+		case "ctrl+p":
+			m.cfg.Pair = !m.cfg.Pair
+			m.appendPlain(m.styles.dim.Render(fmt.Sprintf("pair mode: %v (%s)", m.cfg.Pair, pairLabel(m.cfg))))
+			return m, nil
 		case "ctrl+b":
 			m.showSide = !m.showSide
 			m.relayout()
@@ -1346,6 +1392,15 @@ func (m Model) renderSidebar(h int) string {
 	b = append(b, kv("RAG", fmt.Sprintf("%d chunks", chunkCount(m.cfg.RagIndex))))
 	b = append(b, kv("Sess", shortPreview(m.sessionName, 15)))
 	b = append(b, kv("Theme", th.Name))
+	b = append(b, "")
+	b = append(b, st.sideTitle.Render("PAIR"))
+	b = append(b, rule)
+	if m.cfg.Pair {
+		b = append(b, kv("Think", shortPreview(m.cfg.PairThinkerKey, 15)))
+		b = append(b, kv("Build", shortPreview(m.cfg.PairBuilderKey, 15)))
+	} else {
+		b = append(b, st.dim.Render("off (^P or /pair)"))
+	}
 	if m.hasCluster {
 		s := m.clusterSnap
 		dot := func(ok bool) string {
@@ -1386,6 +1441,10 @@ func (m Model) View() string {
 	if m.cfg.RAG {
 		ragPill = st.pillOn.Render("RAG")
 	}
+	pairPill := st.pill.Render("PAIR")
+	if m.cfg.Pair {
+		pairPill = st.pillOn.Render("PAIR")
+	}
 	opsPill := st.pill.Render("OPS")
 	if m.cfg.Ops {
 		opsPill = st.pillOn.Render("OPS")
@@ -1396,13 +1455,17 @@ func (m Model) View() string {
 	}
 
 	modelBadge := shortPreview(m.cfg.Preset.ID, 18)
-	if m.cfg.Preset.Role != "" {
+	if m.cfg.Pair {
+		modelBadge = shortPreview(m.cfg.PairThinkerKey, 10) + "⇄" + shortPreview(m.cfg.PairBuilderKey, 10)
+	} else if m.cfg.Preset.Role != "" {
 		modelBadge = strings.ToUpper(m.cfg.Preset.Role) + ":" + shortPreview(m.cfg.Preset.Key, 12)
 	}
 	leftParts := []string{
 		st.badge.Render("juthi"),
 		" ",
 		st.pillSec.Render(modelBadge),
+		" ",
+		pairPill,
 		" ",
 		st.pill.Render("think:" + m.cfg.Think),
 		" ",
@@ -1457,7 +1520,7 @@ func (m Model) View() string {
 		composer = st.inputBox.Width(max(20, m.width-2)).Render(m.input.View())
 	}
 
-	hints := "Enter send · /thinker /builder /moe /plan /all /cluster · ^B side · ^R rag · /help"
+	hints := "Enter send · ^P pair · /swap · /all · /cluster · ^B side · ^R rag · /help"
 	if m.busy {
 		hints = "Ctrl+C cancel stream · PgUp/PgDn or wheel to scroll"
 	}
@@ -1599,6 +1662,205 @@ func (m *Model) autoCompact() bool {
 		}
 	}
 	return changed
+}
+
+func pairLabel(cfg Config) string {
+	if !cfg.Pair {
+		return "off"
+	}
+	return fmt.Sprintf("%s⇄%s", cfg.PairThinkerKey, cfg.PairBuilderKey)
+}
+
+// ParseReviewVerdict returns ("fix", instruction) when Thinker requests a follow-up build step,
+// otherwise ("done", summary).
+func ParseReviewVerdict(reply string) (string, string) {
+	trimmed := strings.TrimSpace(reply)
+	upper := strings.ToUpper(trimmed)
+	if strings.HasPrefix(upper, "FIX:") {
+		return "fix", strings.TrimSpace(trimmed[4:])
+	}
+	if strings.HasPrefix(upper, "DONE:") {
+		return "done", strings.TrimSpace(trimmed[5:])
+	}
+	return "done", trimmed
+}
+
+func runPairLoop(
+	ctx context.Context,
+	ch chan streamEvent,
+	cfg Config,
+	thinker engine.Preset,
+	builder engine.Preset,
+	userText string,
+	promptText string,
+	historyMsgs []map[string]any,
+) {
+	maxRounds := cfg.PairMaxRounds
+	if maxRounds <= 0 {
+		maxRounds = 2
+	}
+	schemas := tools.Schemas()
+	workMsgs := make([]map[string]any, len(historyMsgs))
+	copy(workMsgs, historyMsgs)
+
+	// Step 1: Thinker plans cleanly (no tools, tight build brief)
+	ch <- streamEvent{kind: "status", text: fmt.Sprintf("→ thinker(%s): planning...", thinker.Key)}
+	thinkSys := "You are the Thinker/Architect paired with a Builder agent that has read_file, write_file, edit_file, bash, search_kb. " +
+		"Produce a tight actionable build brief (max 8 short lines): exact goal, files/edits or commands, and one quick verification check. No fluff."
+	if !cfg.UseTools {
+		thinkSys = "You are the Thinker paired with a Builder agent (tools disabled). Produce a concise structured plan (max 5 short lines). No fluff."
+	}
+	thinkMsgs := []map[string]any{
+		{"role": "system", "content": thinkSys},
+		{"role": "user", "content": promptText},
+	}
+	planRes, err := client.StreamChat(
+		ctx, thinker.Endpoint, thinker.ID, thinker.Harmony,
+		thinkMsgs, nil, false, "none", 450, 0.2,
+		client.Callbacks{OnContent: func(t string) { ch <- streamEvent{kind: "tok", text: t} }},
+	)
+	if err != nil {
+		ch <- streamEvent{kind: "status", text: fmt.Sprintf("thinker unavailable (%v) — falling back to builder directly", err)}
+		planRes.Content = ""
+	} else {
+		ch <- streamEvent{kind: "status", text: fmt.Sprintf("[thinker %s | %.2fs | %.1f tok/s | in=%d out=%d]",
+			thinker.Key, planRes.Elapsed.Seconds(), planRes.TokPerSec, planRes.PromptTokens, planRes.OutputTokens)}
+	}
+
+	buildInput := promptText
+	if strings.TrimSpace(planRes.Content) != "" {
+		buildInput = fmt.Sprintf("%s\n\n<thinker_plan model=\"%s\">\n%s\n</thinker_plan>\nExecute the plan concisely using tools if needed, then verify.", promptText, thinker.Key, strings.TrimSpace(planRes.Content))
+	}
+	workMsgs[len(workMsgs)-1] = map[string]any{"role": "user", "content": buildInput}
+
+	var toolTrace strings.Builder
+	finalBuilderReply := ""
+	usedTools := false
+
+	for round := 1; round <= maxRounds; round++ {
+		ch <- streamEvent{kind: "status", text: fmt.Sprintf("→ builder(%s): round %d/%d executing...", builder.Key, round, maxRounds)}
+		roundDone := false
+		for step := 0; step < 8; step++ {
+			res, err := client.StreamChat(
+				ctx, builder.Endpoint, builder.ID, builder.Harmony,
+				workMsgs, schemas, cfg.UseTools, "none", cfg.MaxTokens, cfg.Temperature,
+				client.Callbacks{
+					OnContent:   func(t string) { ch <- streamEvent{kind: "tok", text: t} },
+					OnReasoning: func(t string) { ch <- streamEvent{kind: "think", text: t} },
+				},
+			)
+			if err != nil {
+				ch <- streamEvent{kind: "done", err: err}
+				return
+			}
+			ch <- streamEvent{kind: "status", text: fmt.Sprintf("[builder %s | %.2fs | %.1f tok/s | in=%d out=%d]",
+				builder.Key, res.Elapsed.Seconds(), res.TokPerSec, res.PromptTokens, res.OutputTokens)}
+			if len(res.ToolCalls) == 0 {
+				finalBuilderReply = res.Content
+				workMsgs = append(workMsgs, map[string]any{"role": "assistant", "content": res.Content})
+				roundDone = true
+				break
+			}
+			usedTools = true
+			var tcJSON []map[string]any
+			for _, tc := range res.ToolCalls {
+				tcJSON = append(tcJSON, map[string]any{
+					"id":   tc.ID,
+					"type": "function",
+					"function": map[string]any{
+						"name":      tc.Name,
+						"arguments": tc.Arguments,
+					},
+				})
+			}
+			if builder.Harmony {
+				assistantText := res.Content
+				if assistantText == "" {
+					var sb strings.Builder
+					for _, tc := range res.ToolCalls {
+						fmt.Fprintf(&sb, "calling %s(%s)\n", tc.Name, tc.Arguments)
+					}
+					assistantText = sb.String()
+				}
+				workMsgs = append(workMsgs, map[string]any{"role": "assistant", "content": assistantText})
+			} else {
+				var cVal any = res.Content
+				if res.Content == "" {
+					cVal = nil
+				}
+				workMsgs = append(workMsgs, map[string]any{"role": "assistant", "content": cVal, "tool_calls": tcJSON})
+			}
+			for _, tc := range res.ToolCalls {
+				ch <- streamEvent{kind: "status", text: "→ " + tc.Name + "(" + shortPreview(tc.Arguments, 90) + ")"}
+				out := ""
+				if tc.Name == "bash" && !cfg.AutoYes {
+					var parsed struct {
+						Command string `json:"command"`
+					}
+					_ = json.Unmarshal([]byte(tc.Arguments), &parsed)
+					reply := make(chan bool, 1)
+					ch <- streamEvent{kind: "confirm", command: parsed.Command, reply: reply}
+					if <-reply {
+						out = tools.Execute(tc.Name, tc.Arguments, cfg.RagIndex)
+					} else {
+						out = "cancelled by user"
+					}
+				} else {
+					out = tools.Execute(tc.Name, tc.Arguments, cfg.RagIndex)
+				}
+				fmt.Fprintf(&toolTrace, "%s(%s) => %s\n", tc.Name, shortPreview(tc.Arguments, 100), shortPreview(out, 240))
+				if builder.Harmony {
+					workMsgs = append(workMsgs, map[string]any{
+						"role":    "user",
+						"content": fmt.Sprintf("<tool_result name=\"%s\">\n%s\n</tool_result>", tc.Name, out),
+					})
+				} else {
+					workMsgs = append(workMsgs, map[string]any{
+						"role":         "tool",
+						"tool_call_id": tc.ID,
+						"content":      out,
+					})
+				}
+			}
+		}
+		if !roundDone {
+			ch <- streamEvent{kind: "done", messages: historyMsgs, err: fmt.Errorf("builder hit step limit")}
+			return
+		}
+		if !usedTools || round >= maxRounds || strings.TrimSpace(planRes.Content) == "" {
+			break
+		}
+		// Step 3: Thinker reviews the executed tool trace + Builder reply
+		ch <- streamEvent{kind: "status", text: fmt.Sprintf("→ thinker(%s): reviewing build...", thinker.Key)}
+		reviewMsgs := []map[string]any{
+			{"role": "system", "content": "You are the Thinker reviewing a Builder's execution. Reply strictly with either `DONE: <1-line confirmation>` if the request succeeded, or `FIX: <concise exact build command/edit>` if something failed or is missing."},
+			{"role": "user", "content": fmt.Sprintf("Original request: %s\n\nTool trace:\n%s\n\nBuilder summary:\n%s", userText, shortPreview(toolTrace.String(), 1800), shortPreview(finalBuilderReply, 800))},
+		}
+		revRes, err := client.StreamChat(
+			ctx, thinker.Endpoint, thinker.ID, thinker.Harmony,
+			reviewMsgs, nil, false, "none", 220, 0.1,
+			client.Callbacks{OnContent: func(t string) { ch <- streamEvent{kind: "tok", text: t} }},
+		)
+		if err != nil {
+			break
+		}
+		ch <- streamEvent{kind: "status", text: fmt.Sprintf("[review %s | %.2fs | %.1f tok/s | in=%d out=%d]",
+			thinker.Key, revRes.Elapsed.Seconds(), revRes.TokPerSec, revRes.PromptTokens, revRes.OutputTokens)}
+		verdict, detail := ParseReviewVerdict(revRes.Content)
+		if verdict != "fix" || detail == "" {
+			break
+		}
+		workMsgs = append(workMsgs, map[string]any{
+			"role":    "user",
+			"content": fmt.Sprintf("<thinker_fix>\n%s\n</thinker_fix>\nApply this targeted fix now and verify.", detail),
+		})
+	}
+
+	// Keep conversation history clean (no injected <kb_context> / <thinker_plan> bloat)
+	clean := make([]map[string]any, len(historyMsgs))
+	copy(clean, historyMsgs)
+	clean = append(clean, map[string]any{"role": "assistant", "content": finalBuilderReply})
+	ch <- streamEvent{kind: "done", messages: clean}
 }
 
 func chunkCount(idx *rag.Index) int {
