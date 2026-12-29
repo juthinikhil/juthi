@@ -8,11 +8,17 @@ import (
 	"github.com/charmbracelet/glamour/styles"
 )
 
+type glamourCache struct {
+	renderer *glamour.TermRenderer
+	width    int
+	theme    string
+}
+
 func strPtr(s string) *string { return &s }
 func uintPtr(u uint) *uint    { return &u }
 
 // juthiMDStyle adapts glamour's dark style to the active TUI theme and removes
-// the outer margin so rendered markdown fits cleanly inside the chat card.
+// the outer margin so rendered markdown fits cleanly inside the role block.
 func juthiMDStyle(t Theme) ansi.StyleConfig {
 	s := styles.DarkStyleConfig
 	text := strPtr(string(t.Text))
@@ -47,14 +53,14 @@ func juthiMDStyle(t Theme) ansi.StyleConfig {
 	return s
 }
 
-// renderMarkdown renders a completed assistant reply once (streaming stays
-// raw). The renderer is cached per width+theme; on failure the raw text is used.
+// renderMarkdown renders a completed reply once (streaming stays raw).
+// The renderer is cached per width+theme; on failure raw text is used.
 func (m *Model) renderMarkdown(content string) string {
-	width := m.vp.Width - 2 // card left border + padding
+	width := m.vp.Width - 4 // thick left accent bar + horizontal padding
 	if width < 20 {
 		width = 20
 	}
-	if m.md == nil || m.mdWidth != width || m.mdTheme != m.styles.theme.Name {
+	if m.md == nil || m.md.width != width || m.md.theme != m.styles.theme.Name {
 		r, err := glamour.NewTermRenderer(
 			glamour.WithStyles(juthiMDStyle(m.styles.theme)),
 			glamour.WithWordWrap(width),
@@ -62,11 +68,13 @@ func (m *Model) renderMarkdown(content string) string {
 		if err != nil {
 			return content
 		}
-		m.md = r
-		m.mdWidth = width
-		m.mdTheme = m.styles.theme.Name
+		m.md = &glamourCache{
+			renderer: r,
+			width:    width,
+			theme:    m.styles.theme.Name,
+		}
 	}
-	out, err := m.md.Render(content)
+	out, err := m.md.renderer.Render(content)
 	if err != nil {
 		return content
 	}

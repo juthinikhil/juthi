@@ -19,9 +19,11 @@ type Theme struct {
 	Red        lipgloss.Color
 	Text       lipgloss.Color
 	Muted      lipgloss.Color
+	Subtle     lipgloss.Color
 	Border     lipgloss.Color
 	BorderFoc  lipgloss.Color
 	Surface    lipgloss.Color
+	Panel      lipgloss.Color
 	PillBg     lipgloss.Color
 	Track      lipgloss.Color
 	CodeBg     lipgloss.Color
@@ -43,9 +45,11 @@ var themes = map[string]Theme{
 		Red:        lipgloss.Color("#F7768E"),
 		Text:       lipgloss.Color("#C0CAF5"),
 		Muted:      lipgloss.Color("#7A88CF"),
+		Subtle:     lipgloss.Color("#565F89"),
 		Border:     lipgloss.Color("#3B4261"),
 		BorderFoc:  lipgloss.Color("#7AA2F7"),
 		Surface:    lipgloss.Color("#16161E"),
+		Panel:      lipgloss.Color("#1A1B26"),
 		PillBg:     lipgloss.Color("#24283B"),
 		Track:      lipgloss.Color("#292E42"),
 		CodeBg:     lipgloss.Color("#1F2335"),
@@ -57,7 +61,7 @@ var themes = map[string]Theme{
 		Name:       "ocean",
 		Accent:     lipgloss.Color("#5CE1E6"),
 		AccentFg:   lipgloss.Color("#06131A"),
-		Secondary:  lipgloss.Color("#38BDF8"),
+		Secondary:  lipgloss.Color("#A78BFA"),
 		Green:      lipgloss.Color("#4ADE80"),
 		GreenFg:    lipgloss.Color("#052E16"),
 		Amber:      lipgloss.Color("#FBBF24"),
@@ -65,9 +69,11 @@ var themes = map[string]Theme{
 		Red:        lipgloss.Color("#F87171"),
 		Text:       lipgloss.Color("#E2E8F0"),
 		Muted:      lipgloss.Color("#94A3B8"),
+		Subtle:     lipgloss.Color("#64748B"),
 		Border:     lipgloss.Color("#334155"),
 		BorderFoc:  lipgloss.Color("#38BDF8"),
 		Surface:    lipgloss.Color("#0F172A"),
+		Panel:      lipgloss.Color("#131D33"),
 		PillBg:     lipgloss.Color("#1E293B"),
 		Track:      lipgloss.Color("#1E293B"),
 		CodeBg:     lipgloss.Color("#0F172A"),
@@ -77,9 +83,9 @@ var themes = map[string]Theme{
 	},
 	"catppuccin": {
 		Name:       "catppuccin",
-		Accent:     lipgloss.Color("#CBA6F7"),
+		Accent:     lipgloss.Color("#89B4FA"),
 		AccentFg:   lipgloss.Color("#11111B"),
-		Secondary:  lipgloss.Color("#89B4FA"),
+		Secondary:  lipgloss.Color("#CBA6F7"),
 		Green:      lipgloss.Color("#A6E3A1"),
 		GreenFg:    lipgloss.Color("#111A10"),
 		Amber:      lipgloss.Color("#FAB387"),
@@ -87,9 +93,11 @@ var themes = map[string]Theme{
 		Red:        lipgloss.Color("#F38BA8"),
 		Text:       lipgloss.Color("#CDD6F4"),
 		Muted:      lipgloss.Color("#9399B2"),
+		Subtle:     lipgloss.Color("#6C7086"),
 		Border:     lipgloss.Color("#45475A"),
 		BorderFoc:  lipgloss.Color("#89B4FA"),
 		Surface:    lipgloss.Color("#181825"),
+		Panel:      lipgloss.Color("#1E1E2E"),
 		PillBg:     lipgloss.Color("#313244"),
 		Track:      lipgloss.Color("#313244"),
 		CodeBg:     lipgloss.Color("#1E1E2E"),
@@ -99,19 +107,21 @@ var themes = map[string]Theme{
 	},
 	"gruvbox": {
 		Name:       "gruvbox",
-		Accent:     lipgloss.Color("#FABD2F"),
+		Accent:     lipgloss.Color("#83A598"),
 		AccentFg:   lipgloss.Color("#1D2021"),
-		Secondary:  lipgloss.Color("#83A598"),
+		Secondary:  lipgloss.Color("#D3869B"),
 		Green:      lipgloss.Color("#B8BB26"),
 		GreenFg:    lipgloss.Color("#1D2021"),
-		Amber:      lipgloss.Color("#FE8019"),
+		Amber:      lipgloss.Color("#FABD2F"),
 		AmberFg:    lipgloss.Color("#1D2021"),
 		Red:        lipgloss.Color("#FB4934"),
 		Text:       lipgloss.Color("#EBDBB2"),
 		Muted:      lipgloss.Color("#A89984"),
+		Subtle:     lipgloss.Color("#7C6F64"),
 		Border:     lipgloss.Color("#504945"),
 		BorderFoc:  lipgloss.Color("#FABD2F"),
 		Surface:    lipgloss.Color("#1D2021"),
+		Panel:      lipgloss.Color("#282828"),
 		PillBg:     lipgloss.Color("#3C3836"),
 		Track:      lipgloss.Color("#3C3836"),
 		CodeBg:     lipgloss.Color("#282828"),
@@ -131,9 +141,11 @@ var themes = map[string]Theme{
 		Red:        lipgloss.Color("#FCA5A5"),
 		Text:       lipgloss.Color("#E4E4E7"),
 		Muted:      lipgloss.Color("#8A8A93"),
+		Subtle:     lipgloss.Color("#52525B"),
 		Border:     lipgloss.Color("#3F3F46"),
 		BorderFoc:  lipgloss.Color("#E4E4E7"),
 		Surface:    lipgloss.Color("#121214"),
+		Panel:      lipgloss.Color("#18181B"),
 		PillBg:     lipgloss.Color("#27272A"),
 		Track:      lipgloss.Color("#27272A"),
 		CodeBg:     lipgloss.Color("#18181B"),
@@ -160,129 +172,169 @@ func resolveTheme(name string) Theme {
 }
 
 type themeStyles struct {
-	theme       Theme
-	badge       lipgloss.Style
-	pill        lipgloss.Style
-	pillOn      lipgloss.Style
-	pillWarn    lipgloss.Style
-	pillSec     lipgloss.Style
-	headerBar   lipgloss.Style
-	chatPane    lipgloss.Style
-	sidePane    lipgloss.Style
-	sideTitle   lipgloss.Style
-	sideKey     lipgloss.Style
-	sideVal     lipgloss.Style
-	sideRule    lipgloss.Style
-	inputBox    lipgloss.Style
-	inputBusy   lipgloss.Style
-	confirmBox  lipgloss.Style
-	welcomeBox  lipgloss.Style
-	youCard     lipgloss.Style
-	botCard     lipgloss.Style
-	youLabel    lipgloss.Style
-	botLabel    lipgloss.Style
-	metaLine    lipgloss.Style
-	tool        lipgloss.Style
-	dim         lipgloss.Style
-	err         lipgloss.Style
-	think       lipgloss.Style
-	footer      lipgloss.Style
-	barText     lipgloss.Style
-	barTrack    lipgloss.Style
-	scrollBadge lipgloss.Style
+	theme        Theme
+	topBar       lipgloss.Style
+	brand        lipgloss.Style
+	statusBar    lipgloss.Style
+	sidePane     lipgloss.Style
+	sideTitle    lipgloss.Style
+	sideKey      lipgloss.Style
+	sideVal      lipgloss.Style
+	sideRule     lipgloss.Style
+	homeTitle    lipgloss.Style
+	homeSub      lipgloss.Style
+	homeKey      lipgloss.Style
+	composer     lipgloss.Style
+	composerBusy lipgloss.Style
+	confirmBox   lipgloss.Style
+	paletteBox   lipgloss.Style
+	paletteItem  lipgloss.Style
+	paletteSel   lipgloss.Style
+	paletteDesc  lipgloss.Style
+	userCard     lipgloss.Style
+	thinkerCard  lipgloss.Style
+	builderCard  lipgloss.Style
+	reviewDone   lipgloss.Style
+	reviewFix    lipgloss.Style
+	userLabel    lipgloss.Style
+	thinkerLabel lipgloss.Style
+	builderLabel lipgloss.Style
+	modePair     lipgloss.Style
+	modeBuild    lipgloss.Style
+	modePlan     lipgloss.Style
+	metaLine     lipgloss.Style
+	toolLine     lipgloss.Style
+	toolOut      lipgloss.Style
+	dim          lipgloss.Style
+	subtle       lipgloss.Style
+	err          lipgloss.Style
+	think        lipgloss.Style
+	barText      lipgloss.Style
+	barTrack     lipgloss.Style
+	scrollBadge  lipgloss.Style
+	okDot        lipgloss.Style
+	offDot       lipgloss.Style
 }
 
 func buildStyles(t Theme) themeStyles {
 	return themeStyles{
 		theme: t,
-		badge: lipgloss.NewStyle().
+		topBar: lipgloss.NewStyle().
+			Foreground(t.Muted).
+			Padding(0, 2),
+		brand: lipgloss.NewStyle().
 			Bold(true).
-			Foreground(t.AccentFg).
-			Background(t.Accent).
-			Padding(0, 1),
-		pill: lipgloss.NewStyle().
-			Foreground(t.Text).
-			Background(t.PillBg).
-			Padding(0, 1),
-		pillOn: lipgloss.NewStyle().
-			Bold(true).
-			Foreground(t.GreenFg).
-			Background(t.Green).
-			Padding(0, 1),
-		pillWarn: lipgloss.NewStyle().
-			Bold(true).
-			Foreground(t.AmberFg).
-			Background(t.Amber).
-			Padding(0, 1),
-		pillSec: lipgloss.NewStyle().
-			Foreground(t.Secondary).
-			Background(t.PillBg).
-			Padding(0, 1),
-		headerBar: lipgloss.NewStyle().
-			Background(t.Surface).
 			Foreground(t.Text),
-		chatPane: lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(t.Border).
-			Padding(0, 1),
+		statusBar: lipgloss.NewStyle().
+			Foreground(t.Muted).
+			Background(t.Surface).
+			Padding(0, 2),
 		sidePane: lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
+			Border(lipgloss.NormalBorder(), false, false, false, true).
 			BorderForeground(t.Border).
-			Padding(0, 1),
+			Padding(0, 2),
 		sideTitle: lipgloss.NewStyle().
 			Bold(true).
-			Foreground(t.Accent),
+			Foreground(t.Text),
 		sideKey: lipgloss.NewStyle().
-			Foreground(t.Muted),
+			Foreground(t.Subtle),
 		sideVal: lipgloss.NewStyle().
-			Foreground(t.Text).
-			Bold(true),
+			Foreground(t.Text),
 		sideRule: lipgloss.NewStyle().
 			Foreground(t.Border),
-		inputBox: lipgloss.NewStyle().
+		homeTitle: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(t.Text),
+		homeSub: lipgloss.NewStyle().
+			Foreground(t.Muted),
+		homeKey: lipgloss.NewStyle().
+			Foreground(t.Text).
+			Bold(true),
+		composer: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
-			BorderForeground(t.BorderFoc).
+			BorderForeground(t.Border).
+			Background(t.Panel).
 			Padding(0, 1),
-		inputBusy: lipgloss.NewStyle().
+		composerBusy: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(t.Amber).
+			Background(t.Panel).
 			Padding(0, 1),
 		confirmBox: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(t.Amber).
+			Background(t.Panel).
 			Foreground(t.Amber).
 			Padding(0, 1),
-		welcomeBox: lipgloss.NewStyle().
+		paletteBox: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(t.Border).
-			Padding(0, 1),
-		youCard: lipgloss.NewStyle().
-			Border(lipgloss.ThickBorder(), false, false, false, true).
-			BorderForeground(t.Green).
-			PaddingLeft(1),
-		botCard: lipgloss.NewStyle().
-			Border(lipgloss.ThickBorder(), false, false, false, true).
-			BorderForeground(t.Accent).
-			PaddingLeft(1),
-		youLabel: lipgloss.NewStyle().Bold(true).Foreground(t.Green),
-		botLabel: lipgloss.NewStyle().Bold(true).Foreground(t.Accent),
-		metaLine: lipgloss.NewStyle().Foreground(t.Muted),
-		tool:     lipgloss.NewStyle().Foreground(t.Secondary),
-		dim:      lipgloss.NewStyle().Foreground(t.Muted),
-		err:      lipgloss.NewStyle().Foreground(t.Red).Bold(true),
-		think:    lipgloss.NewStyle().Foreground(t.Muted).Italic(true),
-		footer: lipgloss.NewStyle().
-			Foreground(t.Muted).
 			Background(t.Surface).
 			Padding(0, 1),
+		paletteItem: lipgloss.NewStyle().
+			Foreground(t.Text),
+		paletteSel: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(t.AccentFg).
+			Background(t.Accent),
+		paletteDesc: lipgloss.NewStyle().
+			Foreground(t.Muted),
+		userCard: lipgloss.NewStyle().
+			Border(lipgloss.ThickBorder(), false, false, false, true).
+			BorderForeground(t.BorderFoc).
+			Padding(0, 1).
+			Foreground(t.Text),
+		thinkerCard: lipgloss.NewStyle().
+			Border(lipgloss.ThickBorder(), false, false, false, true).
+			BorderForeground(t.Secondary).
+			Padding(0, 1),
+		builderCard: lipgloss.NewStyle().
+			Border(lipgloss.ThickBorder(), false, false, false, true).
+			BorderForeground(t.Accent).
+			Padding(0, 1),
+		reviewDone: lipgloss.NewStyle().
+			Border(lipgloss.ThickBorder(), false, false, false, true).
+			BorderForeground(t.Green).
+			Foreground(t.Green).
+			Padding(0, 1),
+		reviewFix: lipgloss.NewStyle().
+			Border(lipgloss.ThickBorder(), false, false, false, true).
+			BorderForeground(t.Amber).
+			Foreground(t.Amber).
+			Padding(0, 1),
+		userLabel: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(t.BorderFoc),
+		thinkerLabel: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(t.Secondary),
+		builderLabel: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(t.Accent),
+		modePair: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(t.Secondary),
+		modeBuild: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(t.Accent),
+		modePlan: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(t.Amber),
+		metaLine: lipgloss.NewStyle().Foreground(t.Subtle),
+		toolLine: lipgloss.NewStyle().Foreground(t.Muted),
+		toolOut:  lipgloss.NewStyle().Foreground(t.Subtle),
+		dim:      lipgloss.NewStyle().Foreground(t.Muted),
+		subtle:   lipgloss.NewStyle().Foreground(t.Subtle),
+		err:      lipgloss.NewStyle().Foreground(t.Red).Bold(true),
+		think:    lipgloss.NewStyle().Foreground(t.Subtle).Italic(true),
 		barText: lipgloss.NewStyle().
 			Foreground(t.Text).
 			Bold(true),
 		barTrack: lipgloss.NewStyle().
 			Foreground(t.Track),
 		scrollBadge: lipgloss.NewStyle().
-			Foreground(t.Accent).
-			Background(t.PillBg).
-			Padding(0, 1),
+			Foreground(t.Accent),
+		okDot:  lipgloss.NewStyle().Foreground(t.Green),
+		offDot: lipgloss.NewStyle().Foreground(t.Red),
 	}
 }

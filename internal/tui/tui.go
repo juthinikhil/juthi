@@ -15,7 +15,6 @@ import (
 	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/lipgloss"
 
 	"juthi/internal/client"
@@ -28,21 +27,21 @@ import (
 )
 
 type Config struct {
-	App          config.Config
-	Preset       engine.Preset
-	Think        string
-	Ops          bool
+	App            config.Config
+	Preset         engine.Preset
+	Think          string
+	Ops            bool
 	RAG            bool
 	Pair           bool
 	PairThinkerKey string
 	PairBuilderKey string
 	PairMaxRounds  int
 	UseTools       bool
-	ShowThinking bool
-	AutoYes      bool
-	MaxTokens    int
-	Temperature  float64
-	SystemExtra  string
+	ShowThinking   bool
+	AutoYes        bool
+	MaxTokens      int
+	Temperature    float64
+	SystemExtra    string
 	ResumeName     string
 	Endpoint       string
 	Theme          string
@@ -132,8 +131,8 @@ type planDoneMsg struct {
 	err   error
 }
 
-type turnStatusMsg struct {
-	line string
+type turnEventMsg struct {
+	ev streamEvent
 }
 
 type confirmReqMsg struct {
@@ -165,57 +164,76 @@ type ragLoadedMsg struct {
 }
 
 type streamEvent struct {
-	kind     string // "tok", "think", "status", "confirm", "done"
-	text     string
-	command  string
-	reply    chan bool
-	messages []map[string]any
-	err      error
+	kind      string // "tok", "think", "phase", "tool", "tool_done", "metrics", "review", "note", "confirm", "done"
+	role      string // "thinker", "builder", "assistant", "review"
+	label     string
+	text      string
+	toolName  string
+	toolArgs  string
+	toolOut   string
+	elapsed   time.Duration
+	tokRate   float64
+	promptTok int
+	outTok    int
+	verdict   string
+	command   string
+	reply     chan bool
+	messages  []map[string]any
+	err       error
 }
 
 type historyEntry struct {
-	kind string // "plain", "md"
-	text string
+	kind  string // "user", "role_md", "tool", "tool_out", "review", "note", "err", "plain", "md"
+	role  string
+	label string
+	meta  string
+	text  string
+	extra string
 }
 
-// All mutable UI fields are value-safe (no strings.Builder on Model!)
+// Model holds all UI state cleanly by value (no strings.Builder on Model).
 type Model struct {
-	cfg       Config
-	messages  []map[string]any
+	cfg           Config
+	messages      []map[string]any
 	history       []historyEntry
 	wrapped       []string
 	wrappedJoined string
 	wrapWidth     int
-	md        *glamour.TermRenderer
-	mdWidth   int
-	mdTheme   string
-	styles    themeStyles
-	vp        viewport.Model
-	input     textarea.Model
-	spin      spinner.Model
-	width          int
-	height         int
-	busy           bool
+	md            *glamourCache
+	styles        themeStyles
+	vp            viewport.Model
+	input         textarea.Model
+	spin          spinner.Model
+	width         int
+	height        int
+	busy          bool
 	startingEngine bool
-	vram           string
-	clusterSnap    cluster.Snapshot
-	hasCluster     bool
-	showSide       bool
+	vram          string
+	clusterSnap   cluster.Snapshot
+	hasCluster    bool
+	showSide      bool
 
 	streamBuf     string
+	streamRole    string
+	streamLabel   string
+	phaseText     string
 	liveThink     string
 	lastRender    time.Time
 	renderPending bool
+	cwd           string
 	cwdBase       string
 	cancelFn      context.CancelFunc
 	events        chan streamEvent
 
-	promptHist  []string
-	histIdx     int
-	lastReply   string
-	lastPrompt  int
-	lastTokRate float64
-	sessionName string
+	promptHist       []string
+	histIdx          int
+	paletteIdx       int
+	paletteDismissed bool
+	sessionTitle     string
+	lastReply        string
+	lastPrompt       int
+	lastTokRate      float64
+	sessionName      string
 
 	pendingConfirm *confirmReqMsg
 }
@@ -229,29 +247,18 @@ func New(cfg Config) Model {
 	st := buildStyles(th)
 
 	ta := textarea.New()
-	ta.Placeholder = "Message juthi... (Enter send · Alt+Enter newline · /help)"
+	ta.Placeholder = "Ask anything… (tab mode · / commands · shift+tab swap)"
 	ta.Focus()
 	ta.SetHeight(2)
 	ta.ShowLineNumbers = false
 	ta.CharLimit = 8000
-	ta.Prompt = th.PromptChar
-	ta.FocusedStyle.Prompt = lipgloss.NewStyle().Foreground(th.Accent).Bold(true)
-	ta.FocusedStyle.Text = lipgloss.NewStyle().Foreground(th.Text)
-	ta.FocusedStyle.Placeholder = lipgloss.NewStyle().Foreground(th.Muted)
-	ta.FocusedStyle.CursorLine = lipgloss.NewStyle()
-	ta.BlurredStyle.Prompt = lipgloss.NewStyle().Foreground(th.Muted)
-	ta.BlurredStyle.Text = lipgloss.NewStyle().Foreground(th.Muted)
-	ta.BlurredStyle.Placeholder = lipgloss.NewStyle().Foreground(th.Muted)
+	styleInput(&ta, th)
 
-	vp := viewport.New(76, 18)
+	vp := viewport.New(84, 18)
 
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
 	sp.Style = lipgloss.NewStyle().Foreground(th.Accent)
-
-	msgs := []map[string]any{
-		{"role": "system", "content": BuildSystem(cfg)},
-	}
 
 	if cfg.PairMaxRounds <= 0 {
 		cfg.PairMaxRounds = 2
@@ -262,6 +269,11 @@ func New(cfg Config) Model {
 	if cfg.PairBuilderKey == "" {
 		cfg.PairBuilderKey = cfg.App.Cluster.BuilderModel
 	}
+
+	msgs := []map[string]any{
+		{"role": "system", "content": BuildSystem(cfg)},
+	}
+
 	cwd, _ := os.Getwd()
 	m := Model{
 		cfg:            cfg,
@@ -271,8 +283,9 @@ func New(cfg Config) Model {
 		input:          ta,
 		spin:           sp,
 		vram:           "…",
+		cwd:            shortenPath(cwd),
 		cwdBase:        filepath.Base(cwd),
-		showSide:       true,
+		showSide:       false, // OpenCode default: full-width clean canvas; Ctrl+B opens stats drawer
 		startingEngine: cfg.Endpoint == "",
 		busy:           cfg.Endpoint == "",
 		histIdx:        -1,
@@ -283,15 +296,33 @@ func New(cfg Config) Model {
 		if saved, err := session.Load(cfg.ResumeName); err == nil {
 			m.messages = saved.Messages
 			m.sessionName = saved.Name
+			m.sessionTitle = saved.Name
 			m.replayMessages(saved.Messages)
-			m.appendPlain(m.styles.dim.Render(fmt.Sprintf("Resumed `%s` (%d msgs)", saved.Name, len(saved.Messages))))
+			m.appendEntry(historyEntry{kind: "note", text: fmt.Sprintf("resumed %s (%d msgs)", saved.Name, len(saved.Messages))})
 		} else {
-			m.appendPlain(m.styles.err.Render(err.Error()))
+			m.appendEntry(historyEntry{kind: "err", text: err.Error()})
 		}
-	} else {
-		m.appendWelcome()
 	}
 	return m
+}
+
+func styleInput(ta *textarea.Model, th Theme) {
+	prompt := th.PromptChar
+	ta.SetPromptFunc(len([]rune(prompt)), func(lineIdx int) string {
+		if lineIdx == 0 {
+			return prompt
+		}
+		return strings.Repeat(" ", len([]rune(prompt)))
+	})
+	ta.FocusedStyle.Prompt = lipgloss.NewStyle().Foreground(th.Accent).Bold(true)
+	ta.FocusedStyle.Text = lipgloss.NewStyle().Foreground(th.Text)
+	ta.FocusedStyle.Placeholder = lipgloss.NewStyle().Foreground(th.Subtle)
+	ta.FocusedStyle.CursorLine = lipgloss.NewStyle()
+	ta.FocusedStyle.Base = lipgloss.NewStyle().Background(th.Panel)
+	ta.BlurredStyle.Prompt = lipgloss.NewStyle().Foreground(th.Subtle)
+	ta.BlurredStyle.Text = lipgloss.NewStyle().Foreground(th.Muted)
+	ta.BlurredStyle.Placeholder = lipgloss.NewStyle().Foreground(th.Subtle)
+	ta.BlurredStyle.Base = lipgloss.NewStyle().Background(th.Panel)
 }
 
 func (m *Model) applyTheme(name string, persist bool) (string, error) {
@@ -300,17 +331,8 @@ func (m *Model) applyTheme(name string, persist bool) (string, error) {
 	m.cfg.Theme = th.Name
 	m.cfg.App.Theme = th.Name
 	m.md = nil
-	m.mdTheme = ""
 	m.spin.Style = lipgloss.NewStyle().Foreground(th.Accent)
-	m.input.Prompt = th.PromptChar
-	m.input.FocusedStyle.Prompt = lipgloss.NewStyle().Foreground(th.Accent).Bold(true)
-	m.input.FocusedStyle.Text = lipgloss.NewStyle().Foreground(th.Text)
-	m.input.FocusedStyle.Placeholder = lipgloss.NewStyle().Foreground(th.Muted)
-	m.input.FocusedStyle.CursorLine = lipgloss.NewStyle()
-	m.input.BlurredStyle.Prompt = lipgloss.NewStyle().Foreground(th.Muted)
-	m.input.BlurredStyle.Text = lipgloss.NewStyle().Foreground(th.Muted)
-	m.input.BlurredStyle.Placeholder = lipgloss.NewStyle().Foreground(th.Muted)
-	// Re-render history entries using the new theme colors
+	styleInput(&m.input, th)
 	m.rebuildHistory()
 	if persist {
 		if err := config.Save(m.cfg.App); err != nil {
@@ -320,15 +342,38 @@ func (m *Model) applyTheme(name string, persist bool) (string, error) {
 	return th.Name, nil
 }
 
-func (m *Model) appendWelcome() {
-	lines := []string{
-		m.styles.botLabel.Render("juthi") + m.styles.dim.Render(" · dual-laptop AI console"),
-		m.styles.sideKey.Render("Model  ") + m.styles.sideVal.Render(m.cfg.Preset.ID) +
-			m.styles.dim.Render("   Pair ") + m.styles.sideVal.Render(pairLabel(m.cfg)) +
-			m.styles.dim.Render("   KB ") + m.styles.sideVal.Render(fmt.Sprintf("%d chunks", chunkCount(m.cfg.RagIndex))),
-		m.styles.dim.Render("Tips: /pair · /swap · /pair <thinker> <builder> · /all · /cluster · ^P pair · /help"),
+func (m *Model) activeMode() string {
+	if m.cfg.Pair {
+		return "pair"
 	}
-	m.appendPlain(m.styles.welcomeBox.Render(strings.Join(lines, "\n")))
+	if !m.cfg.UseTools {
+		return "plan"
+	}
+	return "build"
+}
+
+func (m *Model) cycleMode() {
+	switch m.activeMode() {
+	case "pair":
+		m.cfg.Pair = false
+		m.cfg.UseTools = true
+		if bp, ok := m.findRolePreset("builder", m.cfg.PairBuilderKey); ok && bp.Endpoint != "" {
+			m.cfg.Preset = bp
+			m.cfg.Endpoint = bp.Endpoint
+			m.cfg.Think = NormalizeThink("none", bp)
+		}
+	case "build":
+		m.cfg.Pair = false
+		m.cfg.UseTools = false
+		if tp, ok := m.findRolePreset("thinker", m.cfg.PairThinkerKey); ok && tp.Endpoint != "" {
+			m.cfg.Preset = tp
+			m.cfg.Endpoint = tp.Endpoint
+		}
+	default: // "plan" -> "pair"
+		m.cfg.Pair = true
+		m.cfg.UseTools = true
+	}
+	m.messages[0] = map[string]any{"role": "system", "content": BuildSystem(m.cfg)}
 }
 
 func (m *Model) replayMessages(msgs []map[string]any) {
@@ -336,26 +381,22 @@ func (m *Model) replayMessages(msgs []map[string]any) {
 		role, _ := msg["role"].(string)
 		content, _ := msg["content"].(string)
 		if role == "user" && content != "" {
-			m.appendPlain("")
-			m.appendPlain(m.styles.youCard.Render(m.styles.youLabel.Render("you") + "\n" + shortPreview(content, 240)))
+			m.appendEntry(historyEntry{kind: "user", text: shortPreview(content, 240)})
 		} else if role == "assistant" && content != "" {
-			m.appendPlain("")
-			m.appendMarkdown(content)
+			m.appendEntry(historyEntry{kind: "role_md", role: "assistant", label: m.cfg.Preset.Key, text: content})
 			m.lastReply = content
 		}
 	}
 }
 
 func (m *Model) rebuildHistory() {
-	m.history = nil
-	m.wrapped = nil
-	if len(m.messages) > 1 {
-		m.replayMessages(m.messages)
-	} else {
-		m.appendWelcome()
+	if len(m.history) == 0 {
+		m.rewrap()
+		m.renderViewport(true)
+		return
 	}
 	m.rewrap()
-	m.renderViewport(true)
+	m.renderViewport(false)
 }
 
 func (m Model) Init() tea.Cmd {
@@ -379,7 +420,7 @@ func (m Model) Init() tea.Cmd {
 
 func wrapPlain(line string, width int) string {
 	if width > 4 && line != "" {
-		return lipgloss.NewStyle().MaxWidth(width).Width(width).Render(line)
+		return lipgloss.NewStyle().MaxWidth(width).Render(line)
 	}
 	return line
 }
@@ -389,18 +430,104 @@ func (m *Model) clearHistory() {
 	m.wrapped = nil
 	m.wrappedJoined = ""
 	m.streamBuf = ""
+	m.streamRole = ""
+	m.streamLabel = ""
+	m.phaseText = ""
 	m.liveThink = ""
 	m.lastPrompt = 0
 	m.lastTokRate = 0
 	m.lastReply = ""
+	m.sessionTitle = ""
+	m.sessionName = "unsaved"
 }
 
-func (m *Model) appendPlain(line string) {
-	m.history = append(m.history, historyEntry{kind: "plain", text: line})
+func (m *Model) renderEntry(e historyEntry, width int) string {
+	st := m.styles
+	cardW := max(16, width)
+	switch e.kind {
+	case "user":
+		return "\n" + st.userCard.Width(cardW).Render(e.text)
+	case "role_md":
+		return "\n" + m.renderRoleCard(e.role, e.label, e.meta, e.text, false, cardW)
+	case "md":
+		return "\n" + m.renderRoleCard("assistant", m.cfg.Preset.Key, "", e.text, false, cardW)
+	case "tool":
+		return st.toolLine.Render("  " + e.text)
+	case "tool_out":
+		return st.toolOut.Render("  " + e.text)
+	case "review":
+		icon := "✓"
+		card := st.reviewDone
+		if e.extra == "fix" {
+			icon = "↻"
+			card = st.reviewFix
+		}
+		head := fmt.Sprintf("%s Review · %s", icon, e.label)
+		if e.meta != "" {
+			head += "  " + e.meta
+		}
+		body := head
+		if strings.TrimSpace(e.text) != "" {
+			body += " — " + shortPreview(e.text, max(24, cardW-len(head)-6))
+		}
+		return "\n" + card.Width(cardW).Render(body)
+	case "note":
+		lines := strings.Split(e.text, "\n")
+		for i, l := range lines {
+			lines[i] = "  " + l
+		}
+		return st.dim.Width(cardW).Render(strings.Join(lines, "\n"))
+	case "err":
+		return st.err.Width(cardW).Render("  ✗ " + e.text)
+	default:
+		return wrapPlain(e.text, width)
+	}
+}
+
+func (m *Model) renderRoleCard(role, label, meta, content string, streaming bool, width int) string {
+	st := m.styles
+	var headStyle lipgloss.Style
+	var cardStyle lipgloss.Style
+	var glyph, title string
+	switch role {
+	case "thinker":
+		headStyle = st.thinkerLabel
+		cardStyle = st.thinkerCard
+		glyph = "◆"
+		title = "Thinker"
+	case "builder":
+		headStyle = st.builderLabel
+		cardStyle = st.builderCard
+		glyph = "▸"
+		title = "Builder"
+	default:
+		headStyle = st.builderLabel
+		cardStyle = st.builderCard
+		glyph = "▸"
+		title = "juthi"
+	}
+	header := headStyle.Render(glyph + " " + title)
+	if label != "" {
+		header += st.subtle.Render(" · " + label)
+	}
+	if meta != "" {
+		header += st.subtle.Render("  " + meta)
+	}
+	body := content
+	if streaming {
+		body = content + "▍"
+	} else {
+		body = m.renderMarkdown(content)
+	}
+	return cardStyle.Width(max(16, width)).Render(header + "\n" + body)
+}
+
+func (m *Model) appendEntry(e historyEntry) {
+	m.history = append(m.history, e)
 	if m.wrapWidth != m.vp.Width {
 		m.rewrap()
 	} else {
-		w := wrapPlain(line, m.vp.Width)
+		w := m.renderEntry(e, m.vp.Width)
 		m.wrapped = append(m.wrapped, w)
 		if len(m.wrapped) == 1 {
 			m.wrappedJoined = w
@@ -408,35 +535,21 @@ func (m *Model) appendPlain(line string) {
 			m.wrappedJoined += "\n" + w
 		}
 	}
-	m.renderViewport(true)
+	m.renderViewport(m.vp.AtBottom() || e.kind == "user" || e.kind == "note" || e.kind == "err" || e.kind == "tool")
+}
+
+func (m *Model) appendPlain(line string) {
+	m.appendEntry(historyEntry{kind: "plain", text: line})
 }
 
 func (m *Model) appendMarkdown(content string) {
-	m.history = append(m.history, historyEntry{kind: "md", text: content})
-	rendered := m.styles.botCard.Render(m.styles.botLabel.Render("juthi") + "\n" + m.renderMarkdown(content))
-	if m.wrapWidth != m.vp.Width {
-		m.rewrap()
-	} else {
-		m.wrapped = append(m.wrapped, rendered)
-		if len(m.wrapped) == 1 {
-			m.wrappedJoined = rendered
-		} else {
-			m.wrappedJoined += "\n" + rendered
-		}
-	}
-	m.renderViewport(m.vp.AtBottom())
+	m.appendEntry(historyEntry{kind: "md", text: content})
 }
 
-// rewrap wraps plain entries once and re-renders markdown at the current width
-// without double-wrapping ANSI backgrounds.
 func (m *Model) rewrap() {
 	m.wrapped = make([]string, len(m.history))
 	for i, e := range m.history {
-		if e.kind == "md" {
-			m.wrapped[i] = m.styles.botCard.Render(m.styles.botLabel.Render("juthi") + "\n" + m.renderMarkdown(e.text))
-		} else {
-			m.wrapped[i] = wrapPlain(e.text, m.vp.Width)
-		}
+		m.wrapped[i] = m.renderEntry(e, m.vp.Width)
 	}
 	m.wrappedJoined = strings.Join(m.wrapped, "\n")
 	m.wrapWidth = m.vp.Width
@@ -450,7 +563,7 @@ func (m *Model) renderViewport(forceBottom bool) {
 	content := m.wrappedJoined
 	if m.busy {
 		if m.liveThink != "" && m.cfg.ShowThinking {
-			tline := wrapPlain(m.styles.think.Render("think · "+m.liveThink), m.vp.Width)
+			tline := wrapPlain(m.styles.think.Render("  thinking · "+shortPreview(m.liveThink, max(20, m.vp.Width-14))), m.vp.Width)
 			if content != "" {
 				content += "\n"
 			}
@@ -458,40 +571,47 @@ func (m *Model) renderViewport(forceBottom bool) {
 		}
 		if m.streamBuf != "" {
 			if content != "" {
-				content += "\n\n"
+				content += "\n"
 			}
-			content += wrapPlain(m.styles.botCard.Render(m.styles.botLabel.Render("juthi")+"\n"+m.streamBuf+"▍"), m.vp.Width)
+			content += "\n" + m.renderRoleCard(m.streamRole, m.streamLabel, "", m.streamBuf, true, m.vp.Width)
 		}
 	}
-	m.vp.SetContent(content)
+	m.vp.SetContent(strings.TrimPrefix(content, "\n"))
 	if wasAtBottom {
 		m.vp.GotoBottom()
 	}
+}
+
+func (m *Model) readingWidth() int {
+	if m.width <= 0 {
+		return 84
+	}
+	avail := m.width - 4
+	if m.showSide && m.width >= 104 {
+		avail -= 29
+	}
+	if avail > 96 {
+		avail = 96
+	}
+	if avail < 20 {
+		avail = 20
+	}
+	return avail
 }
 
 func (m *Model) relayout() {
 	if m.width <= 0 || m.height <= 0 {
 		return
 	}
-	sideW := 0
-	if m.showSide && m.width >= 96 {
-		sideW = 28
+	colW := m.readingWidth()
+	// Reserve: topBar(1) + composer(5) + statusBar(1) = 7
+	bodyH := m.height - 7
+	if bodyH < 5 {
+		bodyH = 5
 	}
-	chatOuterW := m.width - sideW
-	if sideW > 0 {
-		chatOuterW-- // 1-col gap
-	}
-	if chatOuterW < 24 {
-		chatOuterW = 24
-	}
-	// Reserve: header(1) + body borders(2) + input box(4) + status/footer(1) = 8
-	bodyH := m.height - 8
-	if bodyH < 6 {
-		bodyH = 6
-	}
-	m.vp.Width = max(16, chatOuterW-4)
+	m.vp.Width = colW
 	m.vp.Height = bodyH
-	m.input.SetWidth(max(16, m.width-6))
+	m.input.SetWidth(max(16, colW-5))
 	m.renderViewport(true)
 }
 
@@ -506,12 +626,12 @@ func waitEvent(ch chan streamEvent) tea.Cmd {
 			return streamTokenMsg{text: ev.text}
 		case "think":
 			return streamTokenMsg{text: ev.text, reasoning: true}
-		case "status":
-			return turnStatusMsg{line: ev.text}
 		case "confirm":
 			return confirmReqMsg{command: ev.command, reply: ev.reply}
-		default:
+		case "done":
 			return turnDoneMsg{messages: ev.messages, err: ev.err}
+		default:
+			return turnEventMsg{ev: ev}
 		}
 	}
 }
@@ -519,13 +639,19 @@ func waitEvent(ch chan streamEvent) tea.Cmd {
 func (m *Model) startTurn(userText string) tea.Cmd {
 	m.promptHist = append(m.promptHist, userText)
 	m.histIdx = -1
+	m.paletteDismissed = false
+	if m.sessionTitle == "" {
+		m.sessionTitle = shortPreview(userText, 38)
+	}
 	m.busy = true
 	m.streamBuf = ""
 	m.liveThink = ""
+	m.streamRole = "assistant"
+	m.streamLabel = m.cfg.Preset.Key
+	m.phaseText = "thinking"
 	m.lastRender = time.Time{}
 	m.renderPending = false
-	m.appendPlain("")
-	m.appendPlain(m.styles.youCard.Render(m.styles.youLabel.Render("you") + "\n" + userText))
+	m.appendEntry(historyEntry{kind: "user", text: userText})
 
 	promptText := userText
 	if m.cfg.RAG && m.cfg.RagIndex != nil {
@@ -535,7 +661,7 @@ func (m *Model) startTurn(userText string) tea.Cmd {
 			for _, h := range hits {
 				src = append(src, fmt.Sprintf("%s:L%d-%d", filepath.Base(h.Chunk.Source), h.Chunk.StartLine, h.Chunk.EndLine))
 			}
-			m.appendPlain(m.styles.metaLine.Render("  rag · " + strings.Join(src, "  ")))
+			m.appendEntry(historyEntry{kind: "note", text: "rag · " + strings.Join(src, "  ")})
 			ctxText := rag.FormatHits(hits)
 			if len(ctxText) > 3600 {
 				ctxText = ctxText[:3600]
@@ -544,8 +670,6 @@ func (m *Model) startTurn(userText string) tea.Cmd {
 		}
 	}
 
-	// Keep m.messages clean (no stale <kb_context> bloating future turns);
-	// inject RAG chunks only into the outgoing request copy for this turn.
 	m.messages = append(m.messages, map[string]any{"role": "user", "content": userText})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -570,6 +694,11 @@ func (m *Model) startTurn(userText string) tea.Cmd {
 			runPairLoop(ctx, ch, cfg, thinkerP, builderP, userText, promptText, msgs)
 			return
 		}
+		role := "builder"
+		if !cfg.UseTools {
+			role = "thinker"
+		}
+		ch <- streamEvent{kind: "phase", role: role, label: cfg.Preset.Key, text: fmt.Sprintf("%s working", cfg.Preset.Key)}
 		schemas := tools.Schemas()
 		for step := 0; step < 12; step++ {
 			res, err := client.StreamChat(
@@ -593,12 +722,16 @@ func (m *Model) startTurn(userText string) tea.Cmd {
 				return
 			}
 			ch <- streamEvent{
-				kind: "status",
-				text: fmt.Sprintf("[%.2fs | %.1f tok/s | in=%d out=%d]", res.Elapsed.Seconds(), res.TokPerSec, res.PromptTokens, res.OutputTokens),
+				kind:      "metrics",
+				role:      role,
+				label:     cfg.Preset.Key,
+				elapsed:   res.Elapsed,
+				tokRate:   res.TokPerSec,
+				promptTok: res.PromptTokens,
+				outTok:    res.OutputTokens,
 			}
 			if len(res.ToolCalls) == 0 {
 				msgs = append(msgs, map[string]any{"role": "assistant", "content": res.Content})
-				// Do not persist ephemeral <kb_context> from this turn back into m.messages.
 				if promptText != userText && len(m.messages)-1 < len(msgs) {
 					msgs[len(m.messages)-1] = map[string]any{"role": "user", "content": userText}
 				}
@@ -637,24 +770,9 @@ func (m *Model) startTurn(userText string) tea.Cmd {
 			}
 
 			for _, tc := range res.ToolCalls {
-				ch <- streamEvent{kind: "status", text: "→ " + tc.Name + "(" + shortPreview(tc.Arguments, 90) + ")"}
-				out := ""
-				if tc.Name == "bash" && !cfg.AutoYes {
-					var parsed struct {
-						Command string `json:"command"`
-					}
-					_ = json.Unmarshal([]byte(tc.Arguments), &parsed)
-					reply := make(chan bool, 1)
-					ch <- streamEvent{kind: "confirm", command: parsed.Command, reply: reply}
-					allowed := <-reply
-					if !allowed {
-						out = "cancelled by user"
-					} else {
-						out = tools.Execute(tc.Name, tc.Arguments, cfg.RagIndex)
-					}
-				} else {
-					out = tools.Execute(tc.Name, tc.Arguments, cfg.RagIndex)
-				}
+				ch <- streamEvent{kind: "tool", toolName: tc.Name, toolArgs: tc.Arguments}
+				out := execToolConfirm(ch, cfg, tc)
+				ch <- streamEvent{kind: "tool_done", toolName: tc.Name, toolOut: out}
 				if cfg.Preset.Harmony {
 					msgs = append(msgs, map[string]any{
 						"role":    "user",
@@ -678,41 +796,64 @@ func (m *Model) startTurn(userText string) tea.Cmd {
 	return waitEvent(ch)
 }
 
+func execToolConfirm(ch chan streamEvent, cfg Config, tc client.ToolCall) string {
+	if tc.Name == "bash" && !cfg.AutoYes {
+		var parsed struct {
+			Command string `json:"command"`
+		}
+		_ = json.Unmarshal([]byte(tc.Arguments), &parsed)
+		reply := make(chan bool, 1)
+		ch <- streamEvent{kind: "confirm", command: parsed.Command, reply: reply}
+		if !<-reply {
+			return "cancelled by user"
+		}
+	}
+	return tools.Execute(tc.Name, tc.Arguments, cfg.RagIndex)
+}
+
 func (m Model) handleSlash(line string) (Model, tea.Cmd) {
 	parts := strings.Fields(line)
+	if len(parts) == 0 {
+		return m, nil
+	}
+	m.paletteDismissed = false
 	switch parts[0] {
 	case "/quit", "/exit", "/q":
 		return m, tea.Quit
 	case "/help":
-		m.appendPlain(m.styles.dim.Render(
-			"Pair:     /pair [thinker builder]  /swap (flip Thinker⇄Builder)  ^P toggle pair\n" +
-				"Cluster:  /thinker  /builder  /moe  /plan <task>  /all <prompt>  /ask <agent> <prompt>  /cluster\n" +
-				"Model:    /model <key>  /think off|low|med|high  /temp <0..2>  /max-tokens <N>  /show-think\n" +
-				"Context:  /rag  /ops  /tools  /add <file>  /cd <dir>  /compact  /clear  /panel\n" +
-				"Theme:    /theme " + strings.Join(ThemeNames(), "|") + "\n" +
-				"Sessions: /save [name]  /load <name>  /sessions  /export <file.md>  /copy\n" +
-				"System:   /guide  /index  /search <q>  /yes  /status  /stop  /quit\n" +
-				"Keys:     ^P pair · ^B panel · ^R rag · ^O ops · ^T think · ^L clear · ↑/↓ hist · wheel/PgUp/PgDn"))
+		m.appendEntry(historyEntry{kind: "note", text:
+			"Modes:    Tab cycles Pair → Build → Plan · Shift+Tab swaps Thinker ⇄ Builder\n" +
+				"Pair:     /pair [thinker builder] · /swap · ctrl+p toggle pair\n" +
+				"Cluster:  /thinker · /builder · /moe · /plan <task> · /all <prompt> · /ask <agent> <prompt> · /cluster\n" +
+				"Model:    /model <key> · /think off|low|med|high · /temp <0..2> · /max-tokens <N> · /show-think\n" +
+				"Context:  /rag · /ops · /tools · /add <file> · /cd <dir> · /compact · /clear · /panel\n" +
+				"Sessions: /save [name] · /load <name> · /sessions · /export <file.md> · /copy · /theme <name>\n" +
+				"Keys:     / commands · ctrl+b stats drawer · ctrl+r rag · ctrl+l clear · ctrl+c cancel/quit"})
 	case "/pair":
 		if len(parts) >= 3 {
 			tp, ok1 := engine.ParsePreset(m.cfg.App, parts[1])
 			bp, ok2 := engine.ParsePreset(m.cfg.App, parts[2])
 			if !ok1 || !ok2 {
-				m.appendPlain(m.styles.err.Render("usage: /pair <thinker_key> <builder_key>"))
+				m.appendEntry(historyEntry{kind: "err", text: "usage: /pair <thinker_key> <builder_key>"})
 				return m, nil
 			}
 			m.cfg.PairThinkerKey = tp.Key
 			m.cfg.PairBuilderKey = bp.Key
 			m.cfg.Pair = true
-			m.appendPlain(m.styles.dim.Render(fmt.Sprintf("pair ON: Thinker=%s (%s) ⇄ Builder=%s (%s)", tp.Key, tp.ID, bp.Key, bp.ID)))
+			m.cfg.UseTools = true
+			m.appendEntry(historyEntry{kind: "note", text: fmt.Sprintf("pair ON · %s ⇄ %s", tp.Key, bp.Key)})
 			return m, nil
 		}
 		m.cfg.Pair = !m.cfg.Pair
-		m.appendPlain(m.styles.dim.Render(fmt.Sprintf("pair mode: %v (%s)", m.cfg.Pair, pairLabel(m.cfg))))
+		if m.cfg.Pair {
+			m.cfg.UseTools = true
+		}
+		m.appendEntry(historyEntry{kind: "note", text: fmt.Sprintf("pair mode: %v (%s)", m.cfg.Pair, pairLabel(m.cfg))})
 	case "/swap":
 		m.cfg.PairThinkerKey, m.cfg.PairBuilderKey = m.cfg.PairBuilderKey, m.cfg.PairThinkerKey
 		m.cfg.Pair = true
-		m.appendPlain(m.styles.dim.Render(fmt.Sprintf("swapped! Thinker=%s ⇄ Builder=%s", m.cfg.PairThinkerKey, m.cfg.PairBuilderKey)))
+		m.cfg.UseTools = true
+		m.appendEntry(historyEntry{kind: "note", text: fmt.Sprintf("swapped · Thinker=%s ⇄ Builder=%s", m.cfg.PairThinkerKey, m.cfg.PairBuilderKey)})
 	case "/thinker":
 		return m.switchByRole("thinker", m.cfg.App.Cluster.ThinkerModel)
 	case "/builder":
@@ -720,12 +861,12 @@ func (m Model) handleSlash(line string) (Model, tea.Cmd) {
 	case "/moe":
 		return m.switchByRole("moe", m.cfg.App.Cluster.MoEModel)
 	case "/cluster":
-		m.appendPlain(m.styles.dim.Render("Probing two-laptop cluster..."))
+		m.appendEntry(historyEntry{kind: "note", text: "probing both laptops…"})
 		return m, clusterCmd(m.cfg.App, true)
 	case "/plan":
 		task := strings.TrimSpace(strings.TrimPrefix(line, "/plan"))
 		if task == "" {
-			m.appendPlain(m.styles.err.Render("usage: /plan <task>"))
+			m.appendEntry(historyEntry{kind: "err", text: "usage: /plan <task>"})
 			return m, nil
 		}
 		p, ok := m.findRolePreset("thinker", m.cfg.App.Cluster.ThinkerModel)
@@ -737,67 +878,69 @@ func (m Model) handleSlash(line string) (Model, tea.Cmd) {
 			ep = m.cfg.Endpoint
 		}
 		m.busy = true
-		m.appendPlain(m.styles.dim.Render(fmt.Sprintf("Planning with Thinker `%s` (%s)...", p.Key, p.ID)))
+		m.phaseText = fmt.Sprintf("Thinker (%s) planning", p.Key)
+		m.appendEntry(historyEntry{kind: "user", text: "/plan " + task})
 		return m, func() tea.Msg {
 			msgs := []map[string]any{
 				{"role": "system", "content": "You are the Architect/Thinker. Produce a concise numbered implementation plan (max 7 bullets) with exact files/commands. No fluff."},
 				{"role": "user", "content": task},
 			}
 			res, err := client.StreamChat(context.Background(), ep, p.ID, p.Harmony, msgs, nil, false, "none", 600, 0.2, client.Callbacks{})
-			return planDoneMsg{task: task, model: p.ID, plan: res.Content, tps: res.TokPerSec, err: err}
+			return planDoneMsg{task: task, model: p.Key, plan: res.Content, tps: res.TokPerSec, err: err}
 		}
 	case "/all", "/broadcast":
 		prompt := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(line, "/broadcast"), "/all"))
 		if prompt == "" {
-			m.appendPlain(m.styles.err.Render("usage: /all <prompt>"))
+			m.appendEntry(historyEntry{kind: "err", text: "usage: /all <prompt>"})
 			return m, nil
 		}
 		m.busy = true
+		m.phaseText = "asking all 4 agents"
 		appCfg := m.cfg.App
-		m.appendPlain(m.styles.dim.Render("Broadcasting (plan mode) to desktop:agy, juthi:agy, juthi:qwen, juthi:opencode..."))
+		m.appendEntry(historyEntry{kind: "user", text: "/all " + prompt})
 		return m, func() tea.Msg {
 			replies := cluster.Broadcast(context.Background(), appCfg, cluster.DefaultTargets(), prompt, "plan")
 			return broadcastDoneMsg{prompt: prompt, replies: replies}
 		}
 	case "/ask":
 		if len(parts) < 3 {
-			m.appendPlain(m.styles.err.Render("usage: /ask <desktop:agy|juthi:agy|juthi:qwen|juthi:opencode> <prompt>"))
+			m.appendEntry(historyEntry{kind: "err", text: "usage: /ask <desktop:agy|juthi:agy|juthi:qwen|juthi:opencode> <prompt>"})
 			return m, nil
 		}
 		target := parts[1]
 		prompt := strings.TrimSpace(strings.Join(parts[2:], " "))
 		m.busy = true
+		m.phaseText = "asking " + target
 		appCfg := m.cfg.App
-		m.appendPlain(m.styles.dim.Render("Asking " + target + " (plan mode)..."))
+		m.appendEntry(historyEntry{kind: "user", text: fmt.Sprintf("/ask %s %s", target, prompt)})
 		return m, func() tea.Msg {
 			rep := cluster.AskOne(context.Background(), appCfg, target, prompt, "plan")
 			return broadcastDoneMsg{prompt: prompt, replies: []cluster.AgentReply{rep}}
 		}
 	case "/theme":
 		if len(parts) < 2 {
-			m.appendPlain(m.styles.dim.Render("active theme: " + m.styles.theme.Name + "  (available: " + strings.Join(ThemeNames(), ", ") + ")"))
+			m.appendEntry(historyEntry{kind: "note", text: "theme: " + m.styles.theme.Name + " (" + strings.Join(ThemeNames(), ", ") + ")"})
 			return m, nil
 		}
 		target := strings.ToLower(strings.TrimSpace(parts[1]))
 		if _, ok := themes[target]; !ok {
-			m.appendPlain(m.styles.err.Render("unknown theme `" + parts[1] + "` (choose: " + strings.Join(ThemeNames(), ", ") + ")"))
+			m.appendEntry(historyEntry{kind: "err", text: "unknown theme `" + parts[1] + "` (" + strings.Join(ThemeNames(), ", ") + ")"})
 			return m, nil
 		}
 		name, err := m.applyTheme(target, true)
 		if err != nil {
-			m.appendPlain(m.styles.err.Render("theme applied, but save failed: " + err.Error()))
+			m.appendEntry(historyEntry{kind: "err", text: "theme applied, save failed: " + err.Error()})
 		} else {
-			m.appendPlain(m.styles.dim.Render("theme -> " + name + " (saved to " + config.Path() + ")"))
+			m.appendEntry(historyEntry{kind: "note", text: "theme -> " + name})
 		}
 	case "/guide":
-		m.appendPlain(m.styles.dim.Render(
-			"Low-VRAM Quick Guide:\n" +
-				"  1. Use Sparse MoE models (e.g. 20B total / 3-4B active) with --n-cpu-moe N\n" +
-				"  2. Strip unused mmproj vision projectors (~1 GB VRAM saved on 4 GB GPUs)\n" +
-				"  3. Match -t to PHYSICAL cores (hyperthreading hurts MoE matmul!)\n" +
-				"  4. Keep -fa on -ctk q8_0 -ctv q8_0; skip dynamic --moe-cache-mib on PCIe Gen3\n" +
-				"  5. Use BM25 RAG (0 VRAM, <1 ms) — run `juthi kb add <dir>` to grow your KB\n" +
-				"  6. Run `juthi guide` or read docs/LOW_VRAM_GUIDE.md for full benchmarks"))
+		m.appendEntry(historyEntry{kind: "note", text:
+			"Low-VRAM guide:\n" +
+				"  1. Sparse MoE + --n-cpu-moe N keeps active params on GPU\n" +
+				"  2. Skip unused mmproj projectors (~1 GB VRAM saved)\n" +
+				"  3. Set -t to physical cores only\n" +
+				"  4. Keep -fa on -ctk q8_0 -ctv q8_0\n" +
+				"  5. Use BM25 RAG (0 VRAM, <1 ms) with `juthi kb add <dir>`"})
 	case "/panel":
 		m.showSide = !m.showSide
 		m.relayout()
@@ -805,72 +948,72 @@ func (m Model) handleSlash(line string) (Model, tea.Cmd) {
 		if len(parts) > 1 {
 			v, err := strconv.ParseFloat(parts[1], 64)
 			if err != nil || v < 0 || v > 2 {
-				m.appendPlain(m.styles.err.Render("usage: /temp <0.0..2.0>"))
+				m.appendEntry(historyEntry{kind: "err", text: "usage: /temp <0.0..2.0>"})
 				return m, nil
 			}
 			m.cfg.Temperature = v
 		}
-		m.appendPlain(m.styles.dim.Render(fmt.Sprintf("temperature: %.2f", m.cfg.Temperature)))
+		m.appendEntry(historyEntry{kind: "note", text: fmt.Sprintf("temperature: %.2f", m.cfg.Temperature)})
 	case "/max-tokens":
 		if len(parts) > 1 {
 			v, err := strconv.Atoi(parts[1])
 			if err != nil || v < 16 || v > 16384 {
-				m.appendPlain(m.styles.err.Render("usage: /max-tokens <16..16384>"))
+				m.appendEntry(historyEntry{kind: "err", text: "usage: /max-tokens <16..16384>"})
 				return m, nil
 			}
 			m.cfg.MaxTokens = v
 		}
-		m.appendPlain(m.styles.dim.Render(fmt.Sprintf("max-tokens: %d", m.cfg.MaxTokens)))
+		m.appendEntry(historyEntry{kind: "note", text: fmt.Sprintf("max-tokens: %d", m.cfg.MaxTokens)})
 	case "/yes":
 		m.cfg.AutoYes = !m.cfg.AutoYes
-		m.appendPlain(m.styles.dim.Render(fmt.Sprintf("auto-approve bash: %v", m.cfg.AutoYes)))
+		m.appendEntry(historyEntry{kind: "note", text: fmt.Sprintf("auto-approve bash: %v", m.cfg.AutoYes)})
 	case "/clear":
 		m.messages = []map[string]any{{"role": "system", "content": BuildSystem(m.cfg)}}
 		m.clearHistory()
-		m.appendWelcome()
 	case "/rag":
 		m.toggleRAG()
 	case "/ops":
 		m.cfg.Ops = !m.cfg.Ops
 		m.messages[0] = map[string]any{"role": "system", "content": BuildSystem(m.cfg)}
-		m.appendPlain(m.styles.dim.Render(fmt.Sprintf("ops context: %v", m.cfg.Ops)))
+		m.appendEntry(historyEntry{kind: "note", text: fmt.Sprintf("ops context: %v", m.cfg.Ops)})
 	case "/tools":
 		m.cfg.UseTools = !m.cfg.UseTools
 		m.messages[0] = map[string]any{"role": "system", "content": BuildSystem(m.cfg)}
-		m.appendPlain(m.styles.dim.Render(fmt.Sprintf("tools: %v", m.cfg.UseTools)))
+		m.appendEntry(historyEntry{kind: "note", text: fmt.Sprintf("tools: %v", m.cfg.UseTools)})
 	case "/show-think":
 		m.cfg.ShowThinking = !m.cfg.ShowThinking
-		m.appendPlain(m.styles.dim.Render(fmt.Sprintf("show-think: %v", m.cfg.ShowThinking)))
+		m.appendEntry(historyEntry{kind: "note", text: fmt.Sprintf("show-think: %v", m.cfg.ShowThinking)})
 	case "/think":
 		if len(parts) > 1 {
 			m.cfg.Think = NormalizeThink(parts[1], m.cfg.Preset)
 			m.messages[0] = map[string]any{"role": "system", "content": BuildSystem(m.cfg)}
 		}
-		m.appendPlain(m.styles.dim.Render("think: " + m.cfg.Think))
+		m.appendEntry(historyEntry{kind: "note", text: "think: " + m.cfg.Think})
 	case "/cd":
 		if len(parts) < 2 {
 			cwd, _ := os.Getwd()
-			m.appendPlain(m.styles.dim.Render("cwd: " + cwd))
+			m.appendEntry(historyEntry{kind: "note", text: "cwd: " + cwd})
 			return m, nil
 		}
 		target := expandHome(strings.TrimSpace(strings.TrimPrefix(line, "/cd")))
 		if err := os.Chdir(target); err != nil {
-			m.appendPlain(m.styles.err.Render("cd failed: " + err.Error()))
+			m.appendEntry(historyEntry{kind: "err", text: "cd failed: " + err.Error()})
 			return m, nil
 		}
 		cwd, _ := os.Getwd()
+		m.cwd = shortenPath(cwd)
 		m.cwdBase = filepath.Base(cwd)
 		m.messages[0] = map[string]any{"role": "system", "content": BuildSystem(m.cfg)}
-		m.appendPlain(m.styles.dim.Render("cwd -> " + cwd))
+		m.appendEntry(historyEntry{kind: "note", text: "cwd -> " + m.cwd})
 	case "/add":
 		if len(parts) < 2 {
-			m.appendPlain(m.styles.dim.Render("usage: /add <file-path>"))
+			m.appendEntry(historyEntry{kind: "err", text: "usage: /add <file-path>"})
 			return m, nil
 		}
 		fpath := expandHome(strings.TrimSpace(strings.TrimPrefix(line, "/add")))
 		data, err := os.ReadFile(fpath)
 		if err != nil {
-			m.appendPlain(m.styles.err.Render("read failed: " + err.Error()))
+			m.appendEntry(historyEntry{kind: "err", text: "read failed: " + err.Error()})
 			return m, nil
 		}
 		const maxAttach = 12000
@@ -884,16 +1027,16 @@ func (m Model) handleSlash(line string) (Model, tea.Cmd) {
 			"role":    "user",
 			"content": fmt.Sprintf("<file path=\"%s\">\n%s%s\n</file>", fpath, body, note),
 		})
-		m.appendPlain(m.styles.tool.Render(fmt.Sprintf("attached %s (%d bytes)", fpath, len(data))))
+		m.appendEntry(historyEntry{kind: "tool", text: fmt.Sprintf("+ attach %s (%d B)", fpath, len(data))})
 	case "/compact":
 		if len(m.messages) <= 5 {
-			m.appendPlain(m.styles.dim.Render("context already small"))
+			m.appendEntry(historyEntry{kind: "note", text: "context already small"})
 			return m, nil
 		}
 		before := len(m.messages)
 		keep := m.messages[len(m.messages)-4:]
 		m.messages = append([]map[string]any{m.messages[0]}, keep...)
-		m.appendPlain(m.styles.dim.Render(fmt.Sprintf("compacted context: %d -> %d messages", before, len(m.messages))))
+		m.appendEntry(historyEntry{kind: "note", text: fmt.Sprintf("compacted %d -> %d messages", before, len(m.messages))})
 	case "/save":
 		name := "last"
 		if len(parts) > 1 {
@@ -901,49 +1044,51 @@ func (m Model) handleSlash(line string) (Model, tea.Cmd) {
 		}
 		p, err := session.Save(name, m.cfg.Preset.ID, m.messages)
 		if err != nil {
-			m.appendPlain(m.styles.err.Render("save failed: " + err.Error()))
+			m.appendEntry(historyEntry{kind: "err", text: "save failed: " + err.Error()})
 			return m, nil
 		}
 		m.sessionName = name
-		m.appendPlain(m.styles.dim.Render("saved session -> " + p))
+		m.sessionTitle = name
+		m.appendEntry(historyEntry{kind: "note", text: "saved -> " + p})
 	case "/load":
 		if len(parts) < 2 {
-			m.appendPlain(m.styles.dim.Render("usage: /load <name>"))
+			m.appendEntry(historyEntry{kind: "err", text: "usage: /load <name>"})
 			return m, nil
 		}
 		saved, err := session.Load(parts[1])
 		if err != nil {
-			m.appendPlain(m.styles.err.Render(err.Error()))
+			m.appendEntry(historyEntry{kind: "err", text: err.Error()})
 			return m, nil
 		}
 		m.messages = saved.Messages
-		m.sessionName = saved.Name
 		m.clearHistory()
+		m.sessionName = saved.Name
+		m.sessionTitle = saved.Name
 		m.replayMessages(saved.Messages)
-		m.appendPlain(m.styles.dim.Render(fmt.Sprintf("loaded `%s` (%d msgs)", saved.Name, len(saved.Messages))))
+		m.appendEntry(historyEntry{kind: "note", text: fmt.Sprintf("loaded %s (%d msgs)", saved.Name, len(saved.Messages))})
 	case "/sessions":
 		list, err := session.List()
 		if err != nil || len(list) == 0 {
-			m.appendPlain(m.styles.dim.Render("no saved sessions yet (use `/save <name>`)"))
+			m.appendEntry(historyEntry{kind: "note", text: "no saved sessions yet (/save <name>)"})
 			return m, nil
 		}
 		for _, s := range list {
-			m.appendPlain(m.styles.dim.Render(fmt.Sprintf("  %s | %s | %d msgs | %s", s.Name, s.Model, len(s.Messages), s.UpdatedAt)))
+			m.appendEntry(historyEntry{kind: "note", text: fmt.Sprintf("%s · %s · %d msgs · %s", s.Name, s.Model, len(s.Messages), s.UpdatedAt)})
 		}
 	case "/export":
 		if len(parts) < 2 {
-			m.appendPlain(m.styles.dim.Render("usage: /export <file.md>"))
+			m.appendEntry(historyEntry{kind: "err", text: "usage: /export <file.md>"})
 			return m, nil
 		}
 		out := expandHome(strings.TrimSpace(strings.TrimPrefix(line, "/export")))
 		if err := session.ExportMarkdown(out, m.cfg.Preset.ID, m.messages); err != nil {
-			m.appendPlain(m.styles.err.Render("export failed: " + err.Error()))
+			m.appendEntry(historyEntry{kind: "err", text: "export failed: " + err.Error()})
 			return m, nil
 		}
-		m.appendPlain(m.styles.dim.Render("exported markdown -> " + out))
+		m.appendEntry(historyEntry{kind: "note", text: "exported -> " + out})
 	case "/copy":
 		if m.lastReply == "" {
-			m.appendPlain(m.styles.dim.Render("no reply yet to copy"))
+			m.appendEntry(historyEntry{kind: "note", text: "no reply yet to copy"})
 			return m, nil
 		}
 		home, _ := os.UserHomeDir()
@@ -961,20 +1106,20 @@ func (m Model) handleSlash(line string) (Model, tea.Cmd) {
 			}
 		}
 		if copied {
-			m.appendPlain(m.styles.dim.Render("copied last reply to clipboard"))
+			m.appendEntry(historyEntry{kind: "note", text: "copied last reply"})
 		} else {
-			m.appendPlain(m.styles.dim.Render("saved last reply -> " + fallback))
+			m.appendEntry(historyEntry{kind: "note", text: "saved -> " + fallback})
 		}
 	case "/status":
 		m.vram = engine.VRAMUsage()
-		m.appendPlain(m.styles.dim.Render(fmt.Sprintf("model=%s | theme=%s | vram=%s | temp=%.2f | max=%d | rag_chunks=%d | endpoint=%s/v1",
-			m.cfg.Preset.ID, m.styles.theme.Name, m.vram, m.cfg.Temperature, m.cfg.MaxTokens, chunkCount(m.cfg.RagIndex), m.cfg.Endpoint)))
+		m.appendEntry(historyEntry{kind: "note", text: fmt.Sprintf("mode=%s · model=%s · vram=%s · temp=%.2f · rag=%d · endpoint=%s",
+			m.activeMode(), m.cfg.Preset.ID, m.vram, m.cfg.Temperature, chunkCount(m.cfg.RagIndex), m.cfg.Endpoint)})
 	case "/stop":
 		_ = engine.Stop(m.cfg.App)
 		return m, tea.Quit
 	case "/index":
 		m.busy = true
-		m.appendPlain(m.styles.dim.Render("Indexing configured paths..."))
+		m.phaseText = "indexing KB"
 		appCfg := m.cfg.App
 		return m, func() tea.Msg {
 			t0 := time.Now()
@@ -984,22 +1129,22 @@ func (m Model) handleSlash(line string) (Model, tea.Cmd) {
 	case "/search":
 		q := strings.TrimSpace(strings.TrimPrefix(line, "/search"))
 		if q == "" {
-			m.appendPlain(m.styles.dim.Render("usage: /search <query>"))
+			m.appendEntry(historyEntry{kind: "err", text: "usage: /search <query>"})
 			return m, nil
 		}
 		if m.cfg.RagIndex == nil {
 			idx, err := rag.Load()
 			if err != nil {
-				m.appendPlain(m.styles.err.Render(err.Error()))
+				m.appendEntry(historyEntry{kind: "err", text: err.Error()})
 				return m, nil
 			}
 			m.cfg.RagIndex = idx
 		}
 		t0 := time.Now()
 		hits := m.cfg.RagIndex.Search(q, 4)
-		m.appendPlain(m.styles.dim.Render(fmt.Sprintf("[search] %d hits in %.2f ms", len(hits), float64(time.Since(t0).Microseconds())/1000.0)))
+		m.appendEntry(historyEntry{kind: "note", text: fmt.Sprintf("%d hits in %.2f ms", len(hits), float64(time.Since(t0).Microseconds())/1000.0)})
 		for _, h := range hits {
-			m.appendPlain(m.styles.tool.Render(fmt.Sprintf("  %s (L%d-%d, %.1f)", h.Chunk.Source, h.Chunk.StartLine, h.Chunk.EndLine, h.Score)))
+			m.appendEntry(historyEntry{kind: "tool", text: fmt.Sprintf("? %s:%d-%d (%.1f)", h.Chunk.Source, h.Chunk.StartLine, h.Chunk.EndLine, h.Score)})
 		}
 	case "/model":
 		if len(parts) < 2 {
@@ -1007,23 +1152,23 @@ func (m Model) handleSlash(line string) (Model, tea.Cmd) {
 			for _, mc := range m.cfg.App.Models {
 				keys = append(keys, mc.Key)
 			}
-			m.appendPlain(m.styles.dim.Render("usage: /model " + strings.Join(keys, "|")))
+			m.appendEntry(historyEntry{kind: "note", text: "models: " + strings.Join(keys, " · ")})
 			return m, nil
 		}
 		p, ok := engine.ParsePreset(m.cfg.App, parts[1])
 		if !ok {
-			m.appendPlain(m.styles.err.Render("unknown model `" + parts[1] + "`"))
+			m.appendEntry(historyEntry{kind: "err", text: "unknown model `" + parts[1] + "`"})
 			return m, nil
 		}
 		m.busy = true
-		m.appendPlain(m.styles.dim.Render("Switching engine to " + p.ID + "..."))
+		m.phaseText = "switching to " + p.Key
 		appCfg := m.cfg.App
 		return m, func() tea.Msg {
 			ep, err := engine.Start(appCfg, p, nil)
 			return engineReadyMsg{preset: p, endpoint: ep, vram: engine.VRAMUsage(), err: err}
 		}
 	default:
-		m.appendPlain(m.styles.err.Render("unknown command `" + parts[0] + "` (/help for list)"))
+		m.appendEntry(historyEntry{kind: "err", text: "unknown command `" + parts[0] + "` (/help)"})
 	}
 	return m, nil
 }
@@ -1034,10 +1179,37 @@ func (m *Model) toggleRAG() {
 		if idx, err := rag.Load(); err == nil {
 			m.cfg.RagIndex = idx
 		} else {
-			m.appendPlain(m.styles.err.Render("RAG index missing — run `/index`"))
+			m.appendEntry(historyEntry{kind: "err", text: "RAG index missing — run /index"})
 		}
 	}
-	m.appendPlain(m.styles.dim.Render(fmt.Sprintf("rag auto-inject: %v", m.cfg.RAG)))
+	m.appendEntry(historyEntry{kind: "note", text: fmt.Sprintf("rag: %v", m.cfg.RAG)})
+}
+
+func (m *Model) flushStream(meta string) {
+	if m.liveThink != "" && m.cfg.ShowThinking {
+		m.appendEntry(historyEntry{kind: "note", text: "thinking · " + shortPreview(m.liveThink, 240)})
+	}
+	m.liveThink = ""
+	if strings.TrimSpace(m.streamBuf) != "" {
+		m.lastReply = m.streamBuf
+		role := m.streamRole
+		if role == "" {
+			role = "assistant"
+		}
+		label := m.streamLabel
+		if label == "" {
+			label = m.cfg.Preset.Key
+		}
+		m.appendEntry(historyEntry{kind: "role_md", role: role, label: label, meta: meta, text: m.streamBuf})
+		m.streamBuf = ""
+	}
+}
+
+func (m Model) activePalette() []slashCmd {
+	if m.busy || m.paletteDismissed {
+		return nil
+	}
+	return filterCommands(m.input.Value())
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -1072,26 +1244,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		s := msg.snap
 		m.clusterSnap = s
 		m.hasCluster = true
-		peerO := "off"
-		if s.PeerOllamaUp {
-			peerO = fmt.Sprintf("up (%dms)", s.PeerOllamaMs)
-		}
 		if msg.manual && !m.startingEngine {
-			m.appendPlain(m.styles.dim.Render(fmt.Sprintf("cluster · %s ollama=%v (act:%s) br=%v | %s ollama=%s (act:%s) br=%v",
-				s.LocalNode, s.LocalOllamaUp, shortPreview(s.LocalActiveModel, 18), s.LocalBridgeUp,
-				s.PeerNode, peerO, shortPreview(s.PeerActiveModel, 18), s.PeerBridgeUp)))
+			peerO := "off"
+			if s.PeerOllamaUp {
+				peerO = fmt.Sprintf("up (%dms)", s.PeerOllamaMs)
+			}
+			m.appendEntry(historyEntry{kind: "note", text: fmt.Sprintf("%s ollama=%v br=%v  ·  %s ollama=%s br=%v",
+				s.LocalNode, s.LocalOllamaUp, s.LocalBridgeUp, s.PeerNode, peerO, s.PeerBridgeUp)})
 		}
 		return m, nil
 
 	case planDoneMsg:
 		m.busy = false
+		m.phaseText = ""
 		if msg.err != nil {
-			m.appendPlain(m.styles.err.Render("plan error: " + msg.err.Error()))
+			m.appendEntry(historyEntry{kind: "err", text: "plan: " + msg.err.Error()})
 			return m, nil
 		}
-		m.appendPlain("")
-		m.appendPlain(m.styles.metaLine.Render(fmt.Sprintf("  thinker plan · %s (%.1f tok/s)", msg.model, msg.tps)))
-		m.appendMarkdown(msg.plan)
+		m.appendEntry(historyEntry{kind: "role_md", role: "thinker", label: msg.model, meta: fmt.Sprintf("%.1f t/s", msg.tps), text: msg.plan})
 		m.lastReply = msg.plan
 		m.messages = append(m.messages,
 			map[string]any{"role": "user", "content": msg.task},
@@ -1101,18 +1271,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case broadcastDoneMsg:
 		m.busy = false
-		m.appendPlain("")
-		m.appendPlain(m.styles.metaLine.Render("  broadcast · " + shortPreview(msg.prompt, 70)))
+		m.phaseText = ""
 		var sb strings.Builder
 		for _, r := range msg.replies {
-			st := "OK"
+			st := "ok"
 			if !r.OK {
-				st = "ERR"
+				st = "err"
 			}
 			fmt.Fprintf(&sb, "### %s (%s · %.1fs)\n%s\n\n", r.Target, st, r.Elapsed.Seconds(), r.Text)
 		}
 		md := strings.TrimSpace(sb.String())
-		m.appendMarkdown(md)
+		m.appendEntry(historyEntry{kind: "role_md", role: "assistant", label: "all agents", text: md})
 		m.lastReply = md
 		return m, nil
 
@@ -1138,41 +1307,38 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, waitEvent(m.events)
 
-	case turnStatusMsg:
-		if m.liveThink != "" && m.cfg.ShowThinking {
-			m.appendPlain(m.styles.think.Render("think · " + m.liveThink))
-		}
-		m.liveThink = ""
-		if m.streamBuf != "" {
-			m.lastReply = m.streamBuf
-			m.appendPlain("")
-			m.appendMarkdown(m.streamBuf)
+	case turnEventMsg:
+		ev := msg.ev
+		switch ev.kind {
+		case "phase":
+			m.flushStream("")
+			m.streamRole = ev.role
+			m.streamLabel = ev.label
+			m.phaseText = ev.text
+		case "metrics":
+			if ev.promptTok > 0 {
+				m.lastPrompt = ev.promptTok
+			}
+			if ev.tokRate > 0 {
+				m.lastTokRate = ev.tokRate
+			}
+			meta := fmt.Sprintf("%.1fs · %.1f t/s", ev.elapsed.Seconds(), ev.tokRate)
+			m.flushStream(meta)
+		case "tool":
+			m.flushStream("")
+			m.appendEntry(historyEntry{kind: "tool", text: formatToolCall(ev.toolName, ev.toolArgs)})
+		case "tool_done":
+			if line := formatToolResult(ev.toolOut); line != "" {
+				m.appendEntry(historyEntry{kind: "tool_out", text: line})
+			}
+		case "review":
 			m.streamBuf = ""
-		}
-		if strings.Contains(msg.line, "in=") {
-			if idx := strings.Index(msg.line, "in="); idx >= 0 {
-				rest := msg.line[idx+3:]
-				if sp := strings.IndexAny(rest, " ]"); sp > 0 {
-					if n, err := strconv.Atoi(rest[:sp]); err == nil {
-						m.lastPrompt = n
-					}
-				}
-			}
-		}
-		if strings.Contains(msg.line, "tok/s") {
-			if pipe := strings.Index(msg.line, "| "); pipe >= 0 {
-				rest := msg.line[pipe+2:]
-				if sp := strings.Index(rest, " tok/s"); sp > 0 {
-					if v, err := strconv.ParseFloat(strings.TrimSpace(rest[:sp]), 64); err == nil {
-						m.lastTokRate = v
-					}
-				}
-			}
-		}
-		if strings.HasPrefix(msg.line, "→ ") {
-			m.appendPlain(m.styles.tool.Render("  " + msg.line))
-		} else {
-			m.appendPlain(m.styles.metaLine.Render("  " + msg.line))
+			m.liveThink = ""
+			meta := fmt.Sprintf("%.1fs · %.1f t/s", ev.elapsed.Seconds(), ev.tokRate)
+			m.appendEntry(historyEntry{kind: "review", label: ev.label, meta: meta, text: ev.text, extra: ev.verdict})
+		case "note":
+			m.flushStream("")
+			m.appendEntry(historyEntry{kind: "note", text: ev.text})
 		}
 		return m, waitEvent(m.events)
 
@@ -1183,22 +1349,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case turnDoneMsg:
 		m.busy = false
+		m.phaseText = ""
 		m.pendingConfirm = nil
 		if len(msg.messages) > 0 {
 			m.messages = msg.messages
 		}
-		if m.streamBuf != "" {
-			m.lastReply = m.streamBuf
-			m.appendPlain("")
-			m.appendMarkdown(m.streamBuf)
-			m.streamBuf = ""
-		}
-		m.liveThink = ""
+		m.flushStream("")
 		if msg.err != nil {
-			m.appendPlain(m.styles.err.Render("error: " + msg.err.Error()))
+			m.appendEntry(historyEntry{kind: "err", text: msg.err.Error()})
 		}
 		if m.autoCompact() {
-			m.appendPlain(m.styles.dim.Render("  [auto-compact] trimmed older tool outputs to preserve context headroom"))
+			m.appendEntry(historyEntry{kind: "note", text: "auto-compact: trimmed older tool outputs"})
 		}
 		m.renderViewport(false)
 		return m, tea.Batch(vramCmd, clusterCmd(m.cfg.App, false))
@@ -1207,8 +1368,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		wasStarting := m.startingEngine
 		m.startingEngine = false
 		m.busy = false
+		m.phaseText = ""
 		if msg.err != nil {
-			m.appendPlain(m.styles.err.Render("engine error: " + msg.err.Error()))
+			m.appendEntry(historyEntry{kind: "err", text: "engine: " + msg.err.Error()})
 			return m, nil
 		}
 		m.cfg.Preset = msg.preset
@@ -1219,26 +1381,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.vram = msg.vram
 		m.messages[0] = map[string]any{"role": "system", "content": BuildSystem(m.cfg)}
 		if !wasStarting {
-			m.appendPlain(m.styles.dim.Render(fmt.Sprintf("Active: %s (think=%s) | VRAM: %s", msg.preset.ID, m.cfg.Think, msg.vram)))
+			m.appendEntry(historyEntry{kind: "note", text: fmt.Sprintf("active model -> %s (think=%s)", msg.preset.Key, m.cfg.Think)})
 		}
 		return m, nil
 
 	case ragLoadedMsg:
-		if msg.err != nil {
-			m.appendPlain(m.styles.dim.Render("rag · index missing (run /index)"))
-			return m, nil
+		if msg.err == nil {
+			m.cfg.RagIndex = msg.idx
 		}
-		m.cfg.RagIndex = msg.idx
 		return m, nil
 
 	case indexDoneMsg:
 		m.busy = false
+		m.phaseText = ""
 		if msg.err != nil {
-			m.appendPlain(m.styles.err.Render("index error: " + msg.err.Error()))
+			m.appendEntry(historyEntry{kind: "err", text: "index: " + msg.err.Error()})
 			return m, nil
 		}
 		m.cfg.RagIndex = msg.idx
-		m.appendPlain(m.styles.dim.Render(fmt.Sprintf("Indexed %d files -> %d chunks in %.2fs", msg.idx.FileCount, len(msg.idx.Chunks), msg.dur.Seconds())))
+		m.appendEntry(historyEntry{kind: "note", text: fmt.Sprintf("indexed %d files (%d chunks) in %.2fs", msg.idx.FileCount, len(msg.idx.Chunks), msg.dur.Seconds())})
 		return m, nil
 
 	case tea.MouseMsg:
@@ -1261,17 +1422,93 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
+		palette := m.activePalette()
+		if len(palette) > 0 {
+			if m.paletteIdx >= len(palette) {
+				m.paletteIdx = len(palette) - 1
+			}
+			if m.paletteIdx < 0 {
+				m.paletteIdx = 0
+			}
+			switch msg.String() {
+			case "up":
+				if m.paletteIdx > 0 {
+					m.paletteIdx--
+				} else {
+					m.paletteIdx = len(palette) - 1
+				}
+				return m, nil
+			case "down":
+				if m.paletteIdx < len(palette)-1 {
+					m.paletteIdx++
+				} else {
+					m.paletteIdx = 0
+				}
+				return m, nil
+			case "esc":
+				m.paletteDismissed = true
+				return m, nil
+			case "tab":
+				sel := palette[m.paletteIdx]
+				fill := sel.Name
+				if sel.NeedsArgs {
+					fill += " "
+				}
+				m.input.SetValue(fill)
+				m.input.CursorEnd()
+				m.paletteIdx = 0
+				return m, nil
+			case "enter":
+				sel := palette[m.paletteIdx]
+				typed := strings.TrimSpace(m.input.Value())
+				if sel.NeedsArgs && typed != sel.Name {
+					m.input.SetValue(sel.Name + " ")
+					m.input.CursorEnd()
+					return m, nil
+				}
+				m.input.Reset()
+				m.paletteIdx = 0
+				if sel.NeedsArgs {
+					m.input.SetValue(sel.Name + " ")
+					m.input.CursorEnd()
+					return m, nil
+				}
+				return m.handleSlash(sel.Name)
+			}
+		}
+
 		switch msg.String() {
 		case "ctrl+c":
 			if m.busy && m.cancelFn != nil {
 				m.cancelFn()
-				m.appendPlain(m.styles.dim.Render("[cancelled]"))
+				m.appendEntry(historyEntry{kind: "note", text: "cancelled"})
 				return m, nil
 			}
 			return m, tea.Quit
+		case "esc":
+			if m.busy && m.cancelFn != nil {
+				m.cancelFn()
+				m.appendEntry(historyEntry{kind: "note", text: "cancelled"})
+				return m, nil
+			}
+			return m, nil
+		case "tab":
+			if !m.busy {
+				m.cycleMode()
+			}
+			return m, nil
+		case "shift+tab":
+			if !m.busy {
+				m.cfg.PairThinkerKey, m.cfg.PairBuilderKey = m.cfg.PairBuilderKey, m.cfg.PairThinkerKey
+				m.cfg.Pair = true
+				m.cfg.UseTools = true
+			}
+			return m, nil
 		case "ctrl+p":
 			m.cfg.Pair = !m.cfg.Pair
-			m.appendPlain(m.styles.dim.Render(fmt.Sprintf("pair mode: %v (%s)", m.cfg.Pair, pairLabel(m.cfg))))
+			if m.cfg.Pair {
+				m.cfg.UseTools = true
+			}
 			return m, nil
 		case "ctrl+b":
 			m.showSide = !m.showSide
@@ -1283,7 +1520,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+o":
 			m.cfg.Ops = !m.cfg.Ops
 			m.messages[0] = map[string]any{"role": "system", "content": BuildSystem(m.cfg)}
-			m.appendPlain(m.styles.dim.Render(fmt.Sprintf("ops context: %v", m.cfg.Ops)))
+			m.appendEntry(historyEntry{kind: "note", text: fmt.Sprintf("ops: %v", m.cfg.Ops)})
 			return m, nil
 		case "ctrl+t":
 			switch m.cfg.Think {
@@ -1295,12 +1532,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.cfg.Think = m.cfg.Preset.DefaultThink
 			}
 			m.messages[0] = map[string]any{"role": "system", "content": BuildSystem(m.cfg)}
-			m.appendPlain(m.styles.dim.Render("think: " + m.cfg.Think))
+			m.appendEntry(historyEntry{kind: "note", text: "think: " + m.cfg.Think})
 			return m, nil
 		case "ctrl+l":
 			m.messages = []map[string]any{{"role": "system", "content": BuildSystem(m.cfg)}}
 			m.clearHistory()
-			m.appendWelcome()
 			return m, nil
 		case "up":
 			if !m.busy && len(m.promptHist) > 0 && !strings.Contains(m.input.Value(), "\n") {
@@ -1310,6 +1546,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.histIdx--
 				}
 				m.input.SetValue(m.promptHist[m.histIdx])
+				m.input.CursorEnd()
 				return m, nil
 			}
 		case "down":
@@ -1317,6 +1554,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.histIdx < len(m.promptHist)-1 {
 					m.histIdx++
 					m.input.SetValue(m.promptHist[m.histIdx])
+					m.input.CursorEnd()
 				} else {
 					m.histIdx = -1
 					m.input.Reset()
@@ -1335,6 +1573,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			text := strings.TrimSpace(m.input.Value())
 			m.input.Reset()
+			m.paletteDismissed = false
 			if text == "" {
 				return m, nil
 			}
@@ -1348,23 +1587,103 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 
+	prev := m.input.Value()
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
+	if m.input.Value() != prev {
+		m.paletteDismissed = false
+		m.paletteIdx = 0
+	}
 	return m, cmd
+}
+
+func (m Model) modeSummary() (label string, modelText string, style lipgloss.Style, border lipgloss.Color) {
+	st := m.styles
+	th := st.theme
+	switch m.activeMode() {
+	case "pair":
+		return "Pair", pairLabel(m.cfg), st.modePair, th.Secondary
+	case "plan":
+		return "Plan", m.cfg.Preset.Key, st.modePlan, th.Amber
+	default:
+		return "Build", m.cfg.Preset.Key, st.modeBuild, th.Accent
+	}
+}
+
+func (m Model) renderComposer(width int) string {
+	st := m.styles
+	th := st.theme
+	if m.pendingConfirm != nil {
+		return st.confirmBox.Width(max(18, width-2)).Render(
+			fmt.Sprintf("Allow bash?   $ %s    [y] Run   [n] Cancel", shortPreview(m.pendingConfirm.command, max(16, width-40))),
+		)
+	}
+
+	modeName, modelText, modeStyle, accent := m.modeSummary()
+	innerW := max(16, width-4)
+	left := modeStyle.Render(modeName) + st.subtle.Render("  "+shortPreview(modelText, max(10, innerW-24)))
+	if m.cfg.RAG {
+		left += st.subtle.Render(" · rag")
+	}
+	if m.cfg.AutoYes {
+		left += lipgloss.NewStyle().Foreground(th.Amber).Render(" · auto-y")
+	}
+	if m.cfg.Think != "" && m.cfg.Think != "none" && !m.cfg.Pair {
+		left += st.subtle.Render(" · think:" + m.cfg.Think)
+	}
+
+	var right string
+	if m.busy && m.phaseText != "" {
+		right = lipgloss.NewStyle().Foreground(th.Amber).Render(m.spin.View() + " " + m.phaseText)
+	} else {
+		right = st.subtle.Render("tab mode · / cmds")
+	}
+
+	gap := innerW - lipgloss.Width(left) - lipgloss.Width(right)
+	var metaLine string
+	if gap >= 2 {
+		metaLine = left + strings.Repeat(" ", gap) + right
+	} else {
+		metaLine = truncateRunes(left, innerW)
+	}
+
+	box := st.composer.BorderForeground(accent).Width(max(18, width-2))
+	if m.busy {
+		box = st.composerBusy.Width(max(18, width-2))
+	}
+	body := m.input.View() + "\n" + metaLine
+	return box.Render(body)
+}
+
+func (m Model) renderPalette(matches []slashCmd, width int) string {
+	st := m.styles
+	innerW := max(16, width-4)
+	var lines []string
+	for i, c := range matches {
+		name := fmt.Sprintf("%-12s", c.Name)
+		desc := truncateRunes(c.Desc, max(8, innerW-14))
+		row := name + " " + desc
+		if i == m.paletteIdx {
+			row = st.paletteSel.Width(innerW).Render(row)
+		} else {
+			row = st.paletteItem.Render(name) + " " + st.paletteDesc.Render(desc)
+		}
+		lines = append(lines, row)
+	}
+	return st.paletteBox.Width(max(18, width-2)).Render(strings.Join(lines, "\n"))
 }
 
 func (m Model) renderSidebar(h int) string {
 	st := m.styles
 	th := st.theme
-	cwdBase := m.cwdBase
 	usedMB, totalMB := parseVRAM(m.vram)
 	vramCol := barColor(usedMB, totalMB, th.Accent, th.Amber, th.Red)
 	ctxCol := barColor(m.lastPrompt, m.cfg.App.ContextWindow, th.Green, th.Amber, th.Red)
-	vramBar := progressBar(usedMB, totalMB, 16, vramCol, st.barTrack, st.barText)
-	ctxBar := progressBar(m.lastPrompt, m.cfg.App.ContextWindow, 16, ctxCol, st.barTrack, st.barText)
+	vramBar := progressBar(usedMB, totalMB, 14, vramCol, st.barTrack, st.barText)
+	ctxBar := progressBar(m.lastPrompt, m.cfg.App.ContextWindow, 14, ctxCol, st.barTrack, st.barText)
 	tokText := "—"
 	if m.lastTokRate > 0 {
-		tokText = fmt.Sprintf("%.1f tok/s", m.lastTokRate)
+		tokText = fmt.Sprintf("%.1f t/s", m.lastTokRate)
 	}
 	rule := st.sideRule.Render(strings.Repeat("─", 22))
 	kv := func(k, v string) string {
@@ -1372,164 +1691,208 @@ func (m Model) renderSidebar(h int) string {
 	}
 
 	var b []string
-	b = append(b, st.sideTitle.Render("ENGINE"))
+	b = append(b, st.sideTitle.Render("Session"))
 	b = append(b, rule)
-	b = append(b, kv("Model", shortPreview(m.cfg.Preset.ID, 15)))
+	b = append(b, kv("Mode", m.activeMode()))
+	if m.cfg.Pair {
+		b = append(b, kv("Think", shortPreview(m.cfg.PairThinkerKey, 15)))
+		b = append(b, kv("Build", shortPreview(m.cfg.PairBuilderKey, 15)))
+	} else {
+		b = append(b, kv("Model", shortPreview(m.cfg.Preset.Key, 15)))
+	}
 	b = append(b, kv("Speed", tokText))
-	b = append(b, kv("Think", m.cfg.Think))
-	b = append(b, kv("Temp", fmt.Sprintf("%.2f", m.cfg.Temperature)))
+	b = append(b, kv("RAG", fmt.Sprintf("%d chunks", chunkCount(m.cfg.RagIndex))))
 	b = append(b, "")
-	b = append(b, st.sideTitle.Render("MEMORY"))
+	b = append(b, st.sideTitle.Render("Local GPU"))
 	b = append(b, rule)
 	b = append(b, st.sideKey.Render(fmt.Sprintf("VRAM %d/%dM", usedMB, totalMB)))
 	b = append(b, vramBar)
 	b = append(b, st.sideKey.Render(fmt.Sprintf("CTX  %d/%dk", m.lastPrompt, m.cfg.App.ContextWindow/1024)))
 	b = append(b, ctxBar)
-	b = append(b, "")
-	b = append(b, st.sideTitle.Render("WORKSPACE"))
-	b = append(b, rule)
-	b = append(b, kv("Dir", shortPreview(cwdBase, 15)))
-	b = append(b, kv("RAG", fmt.Sprintf("%d chunks", chunkCount(m.cfg.RagIndex))))
-	b = append(b, kv("Sess", shortPreview(m.sessionName, 15)))
-	b = append(b, kv("Theme", th.Name))
-	b = append(b, "")
-	b = append(b, st.sideTitle.Render("PAIR"))
-	b = append(b, rule)
-	if m.cfg.Pair {
-		b = append(b, kv("Think", shortPreview(m.cfg.PairThinkerKey, 15)))
-		b = append(b, kv("Build", shortPreview(m.cfg.PairBuilderKey, 15)))
-	} else {
-		b = append(b, st.dim.Render("off (^P or /pair)"))
-	}
 	if m.hasCluster {
 		s := m.clusterSnap
 		dot := func(ok bool) string {
 			if ok {
-				return lipgloss.NewStyle().Foreground(th.Green).Render("●")
+				return st.okDot.Render("●")
 			}
-			return lipgloss.NewStyle().Foreground(th.Red).Render("○")
+			return st.offDot.Render("○")
 		}
 		peerMs := "off"
 		if s.PeerOllamaUp {
 			peerMs = fmt.Sprintf("%dms", s.PeerOllamaMs)
 		}
 		b = append(b, "")
-		b = append(b, st.sideTitle.Render("CLUSTER (5s)"))
+		b = append(b, st.sideTitle.Render("Cluster"))
 		b = append(b, rule)
-		b = append(b, fmt.Sprintf("%s %s  %s br", dot(s.LocalOllamaUp), shortPreview(s.LocalNode, 7), dot(s.LocalBridgeUp)))
-		if s.LocalActiveModel != "" {
-			b = append(b, st.dim.Render("  "+shortPreview(s.LocalActiveModel, 20)))
-		}
-		b = append(b, fmt.Sprintf("%s %s %s %s br", dot(s.PeerOllamaUp), shortPreview(s.PeerNode, 7), peerMs, dot(s.PeerBridgeUp)))
-		if s.PeerActiveModel != "" {
-			b = append(b, st.dim.Render("  "+shortPreview(s.PeerActiveModel, 20)))
-		}
+		b = append(b, fmt.Sprintf("%s %s", dot(s.LocalOllamaUp), s.LocalNode))
+		b = append(b, fmt.Sprintf("%s %s %s", dot(s.PeerOllamaUp), s.PeerNode, peerMs))
+		b = append(b, st.subtle.Render(fmt.Sprintf("br: %s local  %s peer", dot(s.LocalBridgeUp), dot(s.PeerBridgeUp))))
 	}
 	b = append(b, "")
-	b = append(b, st.sideTitle.Render("KEYS"))
-	b = append(b, rule)
-	b = append(b, st.dim.Render("^B side    ^R rag"))
-	b = append(b, st.dim.Render("^O ops     ^T think"))
-	b = append(b, st.dim.Render("^L clear   ^C stop"))
+	b = append(b, st.subtle.Render("ctrl+b close drawer"))
 
 	return st.sidePane.Width(26).Height(h).Render(strings.Join(b, "\n"))
 }
 
-func (m Model) View() string {
+func (m Model) renderStatusBar() string {
 	st := m.styles
-	ragPill := st.pill.Render("RAG")
-	if m.cfg.RAG {
-		ragPill = st.pillOn.Render("RAG")
+	left := st.dim.Render(m.cwd)
+	if m.hasCluster {
+		s := m.clusterSnap
+		dot := func(ok bool) string {
+			if ok {
+				return st.okDot.Render("●")
+			}
+			return st.offDot.Render("○")
+		}
+		left += "  " + dot(s.LocalOllamaUp) + " " + st.subtle.Render(s.LocalNode) +
+			"  " + dot(s.PeerOllamaUp) + " " + st.subtle.Render(s.PeerNode)
 	}
-	pairPill := st.pill.Render("PAIR")
-	if m.cfg.Pair {
-		pairPill = st.pillOn.Render("PAIR")
-	}
-	opsPill := st.pill.Render("OPS")
-	if m.cfg.Ops {
-		opsPill = st.pillOn.Render("OPS")
-	}
-	toolsPill := st.pill.Render("TOOLS")
-	if m.cfg.UseTools {
-		toolsPill = st.pillOn.Render("TOOLS")
-	}
-
-	modelBadge := shortPreview(m.cfg.Preset.ID, 18)
-	if m.cfg.Pair {
-		modelBadge = shortPreview(m.cfg.PairThinkerKey, 10) + "⇄" + shortPreview(m.cfg.PairBuilderKey, 10)
-	} else if m.cfg.Preset.Role != "" {
-		modelBadge = strings.ToUpper(m.cfg.Preset.Role) + ":" + shortPreview(m.cfg.Preset.Key, 12)
-	}
-	leftParts := []string{
-		st.badge.Render("juthi"),
-		" ",
-		st.pillSec.Render(modelBadge),
-		" ",
-		pairPill,
-		" ",
-		st.pill.Render("think:" + m.cfg.Think),
-		" ",
-		ragPill,
-		" ",
-		opsPill,
-		" ",
-		toolsPill,
-	}
-	if m.cfg.AutoYes {
-		leftParts = append(leftParts, " ", st.pillWarn.Render("AUTO-Y"))
-	}
-	left := lipgloss.JoinHorizontal(lipgloss.Center, leftParts...)
 
 	var right string
-	if m.startingEngine {
-		right = st.headerBar.Render(m.spin.View() + " starting engine")
-	} else if m.busy {
-		right = st.headerBar.Render(m.spin.View() + " streaming")
-	} else if !m.vp.AtBottom() {
-		right = st.scrollBadge.Render(fmt.Sprintf("scroll %d%%", int(m.vp.ScrollPercent()*100)))
-	} else {
-		right = st.pill.Render("● " + st.theme.Name)
+	switch {
+	case m.startingEngine:
+		right = st.dim.Render(m.spin.View() + " starting engine")
+	case m.busy:
+		right = st.dim.Render("esc cancel · streaming")
+	default:
+		parts := []string{st.theme.Name}
+		if m.lastTokRate > 0 {
+			parts = append(parts, fmt.Sprintf("%.1f t/s", m.lastTokRate))
+		}
+		if m.lastPrompt > 0 && m.cfg.App.ContextWindow > 0 {
+			pct := (m.lastPrompt * 100) / m.cfg.App.ContextWindow
+			parts = append(parts, fmt.Sprintf("%d%% ctx", pct))
+		}
+		right = st.subtle.Render(strings.Join(parts, " · "))
 	}
-	gap := 0
-	if m.width > 0 {
-		gap = m.width - lipgloss.Width(left) - lipgloss.Width(right)
-		if gap < 1 {
-			gap = 1
+
+	w := max(20, m.width)
+	inner := max(10, w-4)
+	gap := inner - lipgloss.Width(left) - lipgloss.Width(right)
+	var line string
+	if gap >= 2 {
+		line = left + strings.Repeat(" ", gap) + right
+	} else {
+		line = truncateRunes(right, inner)
+	}
+	return st.statusBar.Width(w).Render(line)
+}
+
+func (m Model) renderHome(colW int) string {
+	st := m.styles
+	title := st.homeTitle.Render("juthi")
+	if colW >= 44 {
+		logo := []string{
+			"  █  █ █  ▀█▀  █ █  █",
+			"  █  █ █   █   █▀█  █",
+			"▀▀   ▀▀▀   ▀   ▀ ▀  ▀",
+		}
+		title = st.homeTitle.Render(strings.Join(logo, "\n"))
+	}
+	sub := st.homeSub.Render("dual-laptop coding agent")
+	composer := m.renderComposer(colW)
+	palette := m.activePalette()
+
+	tips := st.subtle.Render("shift+tab") + st.dim.Render(" swap   ") +
+		st.subtle.Render("ctrl+p") + st.dim.Render(" pair   ") +
+		st.subtle.Render("ctrl+b") + st.dim.Render(" stats   ") +
+		st.subtle.Render("ctrl+l") + st.dim.Render(" clear")
+
+	blocks := []string{
+		lipgloss.PlaceHorizontal(colW, lipgloss.Center, title),
+		lipgloss.PlaceHorizontal(colW, lipgloss.Center, sub),
+		"",
+		composer,
+	}
+	if len(palette) > 0 {
+		blocks = append(blocks, m.renderPalette(palette, colW))
+	} else {
+		blocks = append(blocks, lipgloss.PlaceHorizontal(colW, lipgloss.Center, tips))
+	}
+
+	content := lipgloss.JoinVertical(lipgloss.Left, blocks...)
+	bodyH := max(6, m.height-1)
+	var body string
+	if m.showSide && m.width >= 104 {
+		leftW := max(colW, m.width-27)
+		centered := lipgloss.Place(leftW, bodyH, lipgloss.Center, lipgloss.Center, content)
+		body = lipgloss.JoinHorizontal(lipgloss.Top, centered, m.renderSidebar(bodyH))
+	} else {
+		body = lipgloss.Place(max(20, m.width), bodyH, lipgloss.Center, lipgloss.Center, content)
+	}
+	return lipgloss.JoinVertical(lipgloss.Left, body, m.renderStatusBar())
+}
+
+func (m Model) View() string {
+	if len(m.history) == 0 && !m.busy && m.pendingConfirm == nil {
+		return m.renderHome(m.readingWidth())
+	}
+
+	st := m.styles
+	colW := m.readingWidth()
+
+	title := m.sessionTitle
+	if title == "" {
+		title = m.cwd
+	}
+	leftTop := st.brand.Render("juthi") + st.subtle.Render("  /  "+shortPreview(title, max(12, colW-24)))
+	var rightTop string
+	if m.startingEngine {
+		rightTop = st.dim.Render(m.spin.View() + " starting engine")
+	} else if m.busy {
+		rightTop = st.dim.Render(m.spin.View() + " streaming")
+	} else if !m.vp.AtBottom() {
+		rightTop = st.scrollBadge.Render(fmt.Sprintf("%d%%", int(m.vp.ScrollPercent()*100)))
+	} else {
+		rightTop = st.subtle.Render("ctrl+b stats")
+	}
+	w := max(20, m.width)
+	inner := max(10, w-4)
+	gap := inner - lipgloss.Width(leftTop) - lipgloss.Width(rightTop)
+	var topLine string
+	if gap >= 2 {
+		topLine = leftTop + strings.Repeat(" ", gap) + rightTop
+	} else {
+		topLine = truncateRunes(leftTop, inner)
+	}
+	topBar := st.topBar.Width(w).Render(topLine)
+
+	vpText := m.vp.View()
+	palette := m.activePalette()
+	palBlock := ""
+	if len(palette) > 0 {
+		palBlock = m.renderPalette(palette, colW)
+		palH := strings.Count(palBlock, "\n") + 1
+		lines := strings.Split(vpText, "\n")
+		if len(lines) > palH {
+			vpText = strings.Join(lines[palH:], "\n")
+		} else {
+			vpText = ""
 		}
 	}
-	headerLine := left + st.headerBar.Render(strings.Repeat(" ", gap)) + right
-	header := st.headerBar.Width(max(20, m.width)).Render(headerLine)
+
+	composer := m.renderComposer(colW)
+	chatCol := vpText
+	if palBlock != "" {
+		if chatCol != "" {
+			chatCol += "\n" + palBlock
+		} else {
+			chatCol = palBlock
+		}
+	}
+	mainCol := lipgloss.JoinVertical(lipgloss.Left, chatCol, composer)
 
 	var body string
-	chatW := max(20, m.vp.Width+2)
-	chatPane := st.chatPane.Width(chatW).Height(m.vp.Height).Render(m.vp.View())
-	if m.showSide && m.width >= 96 {
-		body = lipgloss.JoinHorizontal(lipgloss.Top, chatPane, " ", m.renderSidebar(m.vp.Height))
+	if m.showSide && m.width >= 104 {
+		pad := max(1, (m.width-27-colW)/2)
+		leftWrap := lipgloss.NewStyle().PaddingLeft(pad).Width(max(colW, m.width-27)).Render(mainCol)
+		body = lipgloss.JoinHorizontal(lipgloss.Top, leftWrap, m.renderSidebar(max(6, m.height-2)))
 	} else {
-		body = chatPane
+		body = lipgloss.PlaceHorizontal(w, lipgloss.Center, mainCol)
 	}
 
-	var composer string
-	if m.pendingConfirm != nil {
-		composer = st.confirmBox.Width(max(20, m.width-2)).Render(
-			fmt.Sprintf("Run bash: `%s` ?   [y] allow    [n] cancel", m.pendingConfirm.command),
-		)
-	} else if m.busy {
-		composer = st.inputBusy.Width(max(20, m.width-2)).Render(m.input.View())
-	} else {
-		composer = st.inputBox.Width(max(20, m.width-2)).Render(m.input.View())
-	}
-
-	hints := "Enter send · ^P pair · /swap · /all · /cluster · ^B side · ^R rag · /help"
-	if m.busy {
-		hints = "Ctrl+C cancel stream · PgUp/PgDn or wheel to scroll"
-	}
-	if m.width > 4 {
-		hints = truncateRunes(hints, m.width-2)
-	}
-	footer := st.footer.Width(max(20, m.width)).Render(hints)
-
-	return lipgloss.JoinVertical(lipgloss.Left, header, body, composer, footer)
+	return lipgloss.JoinVertical(lipgloss.Left, topBar, body, m.renderStatusBar())
 }
 
 func barColor(val, total int, ok, warn, high lipgloss.Color) lipgloss.Color {
@@ -1589,6 +1952,18 @@ func progressBar(val, total, width int, color lipgloss.Color, trackStyle, textSt
 	return on + off + pct
 }
 
+func shortenPath(p string) string {
+	home, err := os.UserHomeDir()
+	if err == nil && home != "" && strings.HasPrefix(p, home) {
+		rel := strings.TrimPrefix(p, home)
+		if rel == "" {
+			return "~"
+		}
+		return "~" + rel
+	}
+	return p
+}
+
 func expandHome(p string) string {
 	if strings.HasPrefix(p, "~") {
 		if home, err := os.UserHomeDir(); err == nil {
@@ -1634,11 +2009,11 @@ func (m *Model) findRolePreset(role, preferredKey string) (engine.Preset, bool) 
 func (m Model) switchByRole(role, preferredKey string) (Model, tea.Cmd) {
 	p, ok := m.findRolePreset(role, preferredKey)
 	if !ok {
-		m.appendPlain(m.styles.err.Render("no `" + role + "` model configured in " + config.Path()))
+		m.appendEntry(historyEntry{kind: "err", text: "no `" + role + "` model configured in " + config.Path()})
 		return m, nil
 	}
 	m.busy = true
-	m.appendPlain(m.styles.dim.Render(fmt.Sprintf("Switching to %s -> %s (%s)...", strings.ToUpper(role), p.Key, p.ID)))
+	m.phaseText = "switching to " + p.Key
 	appCfg := m.cfg.App
 	return m, func() tea.Msg {
 		ep, err := engine.Start(appCfg, p, nil)
@@ -1646,7 +2021,7 @@ func (m Model) switchByRole(role, preferredKey string) (Model, tea.Cmd) {
 	}
 }
 
-// autoCompact trims bulky older tool results once prompt usage crosses 75% of CTX (goose pattern).
+// autoCompact trims bulky older tool results once prompt usage crosses 75% of CTX.
 func (m *Model) autoCompact() bool {
 	if m.cfg.App.ContextWindow <= 0 || m.lastPrompt < (m.cfg.App.ContextWindow*75)/100 {
 		return false
@@ -1668,7 +2043,7 @@ func pairLabel(cfg Config) string {
 	if !cfg.Pair {
 		return "off"
 	}
-	return fmt.Sprintf("%s⇄%s", cfg.PairThinkerKey, cfg.PairBuilderKey)
+	return fmt.Sprintf("%s ⇄ %s", cfg.PairThinkerKey, cfg.PairBuilderKey)
 }
 
 // ParseReviewVerdict returns ("fix", instruction) when Thinker requests a follow-up build step,
@@ -1704,7 +2079,7 @@ func runPairLoop(
 	copy(workMsgs, historyMsgs)
 
 	// Step 1: Thinker plans cleanly (no tools, tight build brief)
-	ch <- streamEvent{kind: "status", text: fmt.Sprintf("→ thinker(%s): planning...", thinker.Key)}
+	ch <- streamEvent{kind: "phase", role: "thinker", label: thinker.Key, text: fmt.Sprintf("Thinker (%s) planning", thinker.Key)}
 	thinkSys := "You are the Thinker/Architect paired with a Builder agent that has read_file, write_file, edit_file, bash, search_kb. " +
 		"Produce a tight actionable build brief (max 8 short lines): exact goal, files/edits or commands, and one quick verification check. No fluff."
 	if !cfg.UseTools {
@@ -1720,11 +2095,18 @@ func runPairLoop(
 		client.Callbacks{OnContent: func(t string) { ch <- streamEvent{kind: "tok", text: t} }},
 	)
 	if err != nil {
-		ch <- streamEvent{kind: "status", text: fmt.Sprintf("thinker unavailable (%v) — falling back to builder directly", err)}
+		ch <- streamEvent{kind: "note", text: fmt.Sprintf("thinker unavailable (%v) — using builder directly", err)}
 		planRes.Content = ""
 	} else {
-		ch <- streamEvent{kind: "status", text: fmt.Sprintf("[thinker %s | %.2fs | %.1f tok/s | in=%d out=%d]",
-			thinker.Key, planRes.Elapsed.Seconds(), planRes.TokPerSec, planRes.PromptTokens, planRes.OutputTokens)}
+		ch <- streamEvent{
+			kind:      "metrics",
+			role:      "thinker",
+			label:     thinker.Key,
+			elapsed:   planRes.Elapsed,
+			tokRate:   planRes.TokPerSec,
+			promptTok: planRes.PromptTokens,
+			outTok:    planRes.OutputTokens,
+		}
 	}
 
 	buildInput := promptText
@@ -1738,7 +2120,11 @@ func runPairLoop(
 	usedTools := false
 
 	for round := 1; round <= maxRounds; round++ {
-		ch <- streamEvent{kind: "status", text: fmt.Sprintf("→ builder(%s): round %d/%d executing...", builder.Key, round, maxRounds)}
+		phase := fmt.Sprintf("Builder (%s) executing", builder.Key)
+		if maxRounds > 1 {
+			phase = fmt.Sprintf("Builder (%s) round %d/%d", builder.Key, round, maxRounds)
+		}
+		ch <- streamEvent{kind: "phase", role: "builder", label: builder.Key, text: phase}
 		roundDone := false
 		for step := 0; step < 8; step++ {
 			res, err := client.StreamChat(
@@ -1753,8 +2139,15 @@ func runPairLoop(
 				ch <- streamEvent{kind: "done", err: err}
 				return
 			}
-			ch <- streamEvent{kind: "status", text: fmt.Sprintf("[builder %s | %.2fs | %.1f tok/s | in=%d out=%d]",
-				builder.Key, res.Elapsed.Seconds(), res.TokPerSec, res.PromptTokens, res.OutputTokens)}
+			ch <- streamEvent{
+				kind:      "metrics",
+				role:      "builder",
+				label:     builder.Key,
+				elapsed:   res.Elapsed,
+				tokRate:   res.TokPerSec,
+				promptTok: res.PromptTokens,
+				outTok:    res.OutputTokens,
+			}
 			if len(res.ToolCalls) == 0 {
 				finalBuilderReply = res.Content
 				workMsgs = append(workMsgs, map[string]any{"role": "assistant", "content": res.Content})
@@ -1791,23 +2184,9 @@ func runPairLoop(
 				workMsgs = append(workMsgs, map[string]any{"role": "assistant", "content": cVal, "tool_calls": tcJSON})
 			}
 			for _, tc := range res.ToolCalls {
-				ch <- streamEvent{kind: "status", text: "→ " + tc.Name + "(" + shortPreview(tc.Arguments, 90) + ")"}
-				out := ""
-				if tc.Name == "bash" && !cfg.AutoYes {
-					var parsed struct {
-						Command string `json:"command"`
-					}
-					_ = json.Unmarshal([]byte(tc.Arguments), &parsed)
-					reply := make(chan bool, 1)
-					ch <- streamEvent{kind: "confirm", command: parsed.Command, reply: reply}
-					if <-reply {
-						out = tools.Execute(tc.Name, tc.Arguments, cfg.RagIndex)
-					} else {
-						out = "cancelled by user"
-					}
-				} else {
-					out = tools.Execute(tc.Name, tc.Arguments, cfg.RagIndex)
-				}
+				ch <- streamEvent{kind: "tool", toolName: tc.Name, toolArgs: tc.Arguments}
+				out := execToolConfirm(ch, cfg, tc)
+				ch <- streamEvent{kind: "tool_done", toolName: tc.Name, toolOut: out}
 				fmt.Fprintf(&toolTrace, "%s(%s) => %s\n", tc.Name, shortPreview(tc.Arguments, 100), shortPreview(out, 240))
 				if builder.Harmony {
 					workMsgs = append(workMsgs, map[string]any{
@@ -1831,7 +2210,7 @@ func runPairLoop(
 			break
 		}
 		// Step 3: Thinker reviews the executed tool trace + Builder reply
-		ch <- streamEvent{kind: "status", text: fmt.Sprintf("→ thinker(%s): reviewing build...", thinker.Key)}
+		ch <- streamEvent{kind: "phase", role: "review", label: thinker.Key, text: fmt.Sprintf("Thinker (%s) reviewing", thinker.Key)}
 		reviewMsgs := []map[string]any{
 			{"role": "system", "content": "You are the Thinker reviewing a Builder's execution. Reply strictly with either `DONE: <1-line confirmation>` if the request succeeded, or `FIX: <concise exact build command/edit>` if something failed or is missing."},
 			{"role": "user", "content": fmt.Sprintf("Original request: %s\n\nTool trace:\n%s\n\nBuilder summary:\n%s", userText, shortPreview(toolTrace.String(), 1800), shortPreview(finalBuilderReply, 800))},
@@ -1839,14 +2218,21 @@ func runPairLoop(
 		revRes, err := client.StreamChat(
 			ctx, thinker.Endpoint, thinker.ID, thinker.Harmony,
 			reviewMsgs, nil, false, "none", 220, 0.1,
-			client.Callbacks{OnContent: func(t string) { ch <- streamEvent{kind: "tok", text: t} }},
+			client.Callbacks{},
 		)
 		if err != nil {
 			break
 		}
-		ch <- streamEvent{kind: "status", text: fmt.Sprintf("[review %s | %.2fs | %.1f tok/s | in=%d out=%d]",
-			thinker.Key, revRes.Elapsed.Seconds(), revRes.TokPerSec, revRes.PromptTokens, revRes.OutputTokens)}
 		verdict, detail := ParseReviewVerdict(revRes.Content)
+		ch <- streamEvent{
+			kind:    "review",
+			role:    "review",
+			label:   thinker.Key,
+			verdict: verdict,
+			text:    detail,
+			elapsed: revRes.Elapsed,
+			tokRate: revRes.TokPerSec,
+		}
 		if verdict != "fix" || detail == "" {
 			break
 		}

@@ -13,16 +13,19 @@ import (
 func testConfig(theme string) Config {
 	app := config.Default()
 	return Config{
-		App:         app,
-		Preset:      engine.FromConfig(app.Models[0]),
-		Think:       "low",
-		RAG:         true,
-		Ops:         true,
-		UseTools:    true,
-		MaxTokens:   2048,
-		Temperature: 0.3,
-		Endpoint:    "http://127.0.0.1:18080",
-		Theme:       theme,
+		App:            app,
+		Preset:         engine.FromConfig(app.Models[0]),
+		Think:          "low",
+		RAG:            true,
+		Ops:            true,
+		Pair:           true,
+		PairThinkerKey: "gemma4-26b",
+		PairBuilderKey: "desktop-9b",
+		UseTools:       true,
+		MaxTokens:      2048,
+		Temperature:    0.3,
+		Endpoint:       "http://127.0.0.1:18080",
+		Theme:          theme,
 	}
 }
 
@@ -88,8 +91,6 @@ func TestClearAndLiveThemeSwitch(t *testing.T) {
 	if um.lastPrompt != 0 || um.lastTokRate != 0 {
 		t.Fatalf("expected reset stats after /clear")
 	}
-
-	// Verify cached wrappedJoined matches strings.Join(wrapped, "\n")
 	if um.wrappedJoined != strings.Join(um.wrapped, "\n") {
 		t.Fatalf("wrappedJoined out of sync after /clear")
 	}
@@ -99,7 +100,6 @@ func TestClearAndLiveThemeSwitch(t *testing.T) {
 		t.Fatalf("wrappedJoined out of sync after appends")
 	}
 
-	// Simulate WindowSizeMsg
 	res, _ := um.Update(tea.WindowSizeMsg{Width: 132, Height: 40})
 	rm := res.(Model)
 	if rm.width != 132 || rm.height != 40 {
@@ -120,7 +120,7 @@ func TestAsyncStartupState(t *testing.T) {
 		t.Fatalf("expected startingEngine and busy when Endpoint is empty")
 	}
 	if !strings.Contains(m.View(), "starting engine") {
-		t.Fatalf("expected header to indicate starting engine")
+		t.Fatalf("expected view to indicate starting engine")
 	}
 	res, _ := m.Update(engineReadyMsg{preset: cfg.Preset, endpoint: "http://127.0.0.1:18080", vram: "3500 MiB, 4096 MiB"})
 	rm := res.(Model)
@@ -146,5 +146,57 @@ func TestParseReviewVerdict(t *testing.T) {
 		if v != tc.verdict || d != tc.detail {
 			t.Fatalf("ParseReviewVerdict(%q) = (%q, %q), want (%q, %q)", tc.in, v, d, tc.verdict, tc.detail)
 		}
+	}
+}
+
+func TestPaletteAndToolFormatting(t *testing.T) {
+	all := filterCommands("/")
+	if len(all) == 0 || len(all) > 8 {
+		t.Fatalf("expected 1..8 slash commands for '/', got %d", len(all))
+	}
+	sw := filterCommands("/sw")
+	if len(sw) == 0 || sw[0].Name != "/swap" {
+		t.Fatalf("expected /swap first for '/sw', got %+v", sw)
+	}
+	if len(filterCommands("/swap now")) != 0 {
+		t.Fatalf("expected empty palette once arguments start")
+	}
+
+	got := formatToolCall("write_file", `{"path":"/tmp/a.py","content":"print(1)"}`)
+	if got != "+ write  /tmp/a.py (8 B)" {
+		t.Fatalf("unexpected write_file format: %q", got)
+	}
+	if !strings.HasPrefix(formatToolCall("bash", `{"command":"ls -la"}`), "$ bash   ls -la") {
+		t.Fatalf("unexpected bash format")
+	}
+	if formatToolResult("line1\nline2\nline3") != "  └ line1 (+2 lines)" {
+		t.Fatalf("unexpected tool result format: %q", formatToolResult("line1\nline2\nline3"))
+	}
+}
+
+func TestModeCycleAndDefaultSidebarHidden(t *testing.T) {
+	m := New(testConfig("ocean"))
+	m.width, m.height = 120, 34
+	m.relayout()
+	if m.showSide {
+		t.Fatalf("expected sidebar hidden by default in OpenCode layout")
+	}
+	if m.activeMode() != "pair" {
+		t.Fatalf("expected initial mode pair, got %s", m.activeMode())
+	}
+	res, _ := m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = res.(Model)
+	if m.activeMode() != "build" || m.cfg.Pair || !m.cfg.UseTools {
+		t.Fatalf("expected build mode after 1st Tab, got %s", m.activeMode())
+	}
+	res, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = res.(Model)
+	if m.activeMode() != "plan" || m.cfg.Pair || m.cfg.UseTools {
+		t.Fatalf("expected plan mode after 2nd Tab, got %s", m.activeMode())
+	}
+	res, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = res.(Model)
+	if m.activeMode() != "pair" || !m.cfg.Pair || !m.cfg.UseTools {
+		t.Fatalf("expected pair mode after 3rd Tab, got %s", m.activeMode())
 	}
 }
