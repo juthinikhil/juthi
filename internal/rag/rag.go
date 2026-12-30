@@ -54,6 +54,20 @@ var skipDirs = map[string]bool{
 	"venv":              true,
 	"test-results":      true,
 	"playwright-report": true,
+	".pytest_cache":     true,
+	".mypy_cache":       true,
+	".ruff_cache":       true,
+	"llama.cpp":         true,
+	"Strata":            true,
+	"jllama":            true,
+	"third_party":       true,
+	"backups":           true,
+	"router-backups":    true,
+	"downloads":         true,
+	"models":            true,
+	"fixtures":          true,
+	"history":           true,
+	"logs":              true,
 }
 
 var allowExts = map[string]bool{

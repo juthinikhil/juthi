@@ -686,13 +686,41 @@ func (m *Model) startTurn(userText string) tea.Cmd {
 
 	thinkerP, hasThinker := m.findRolePreset("thinker", cfg.PairThinkerKey)
 	builderP, hasBuilder := m.findRolePreset("builder", cfg.PairBuilderKey)
-	usePair := cfg.Pair && hasThinker && hasBuilder && thinkerP.Endpoint != "" && builderP.Endpoint != "" && thinkerP.Key != builderP.Key
+	wantPair := cfg.Pair && hasThinker && hasBuilder && thinkerP.Endpoint != "" && builderP.Endpoint != "" && thinkerP.Key != builderP.Key
 
 	go func() {
 		defer close(ch)
-		if usePair {
-			runPairLoop(ctx, ch, cfg, thinkerP, builderP, userText, promptText, msgs)
-			return
+		if wantPair {
+			tEP, tOK, _, _ := engine.ResolveEndpoint(thinkerP)
+			bEP, bOK, _, _ := engine.ResolveEndpoint(builderP)
+			if tOK && bOK {
+				thinkerP.Endpoint = tEP
+				builderP.Endpoint = bEP
+				runPairLoop(ctx, ch, cfg, thinkerP, builderP, userText, promptText, msgs)
+				return
+			}
+			if bOK {
+				ch <- streamEvent{kind: "note", text: fmt.Sprintf("auto-solo: thinker (%s) offline → running %s solo", thinkerP.Key, builderP.Key)}
+				cfg.Preset = builderP
+				cfg.Endpoint = bEP
+				cfg.Think = EffectiveEffort(builderP, "")
+				cfg.MaxTokens = EffectiveMaxTokens(builderP, cfg.MaxTokens)
+				cfg.Temperature = EffectiveTemp(builderP, cfg.Temperature)
+			} else if tOK {
+				ch <- streamEvent{kind: "note", text: fmt.Sprintf("auto-solo: builder (%s) offline → running %s solo", builderP.Key, thinkerP.Key)}
+				cfg.Preset = thinkerP
+				cfg.Endpoint = tEP
+				cfg.Think = EffectiveEffort(thinkerP, "")
+				cfg.MaxTokens = EffectiveMaxTokens(thinkerP, cfg.MaxTokens)
+				cfg.Temperature = EffectiveTemp(thinkerP, cfg.Temperature)
+			} else {
+				ch <- streamEvent{kind: "done", err: fmt.Errorf("both thinker (%s) and builder (%s) are unreachable — run `juthi doctor`", thinkerP.Key, builderP.Key)}
+				return
+			}
+		} else if cfg.Preset.Endpoint != "" {
+			if ep, ok, _, _ := engine.ResolveEndpoint(cfg.Preset); ok {
+				cfg.Endpoint = ep
+			}
 		}
 		role := "builder"
 		if !cfg.UseTools {
@@ -2067,6 +2095,37 @@ func ParseReviewVerdict(reply string) (string, string) {
 	return "done", trimmed
 }
 
+// EffectiveEffort returns an explicit override if non-empty, else the model's
+// configured default_think (defaulting to "none").
+func EffectiveEffort(p engine.Preset, override string) string {
+	if override != "" {
+		return NormalizeThink(override, p)
+	}
+	if strings.TrimSpace(p.DefaultThink) != "" {
+		return NormalizeThink(p.DefaultThink, p)
+	}
+	return "none"
+}
+
+// EffectiveMaxTokens respects per-model max_tokens tuning when present.
+func EffectiveMaxTokens(p engine.Preset, fallback int) int {
+	if p.MaxTokens > 0 {
+		return p.MaxTokens
+	}
+	if fallback > 0 {
+		return fallback
+	}
+	return 4096
+}
+
+// EffectiveTemp respects per-model temperature tuning when present.
+func EffectiveTemp(p engine.Preset, fallback float64) float64 {
+	if p.Temperature != nil {
+		return *p.Temperature
+	}
+	return fallback
+}
+
 func runPairLoop(
 	ctx context.Context,
 	ch chan streamEvent,
@@ -2099,7 +2158,7 @@ func runPairLoop(
 	}
 	planRes, err := client.StreamChat(
 		ctx, thinker.Endpoint, thinker.ID, thinker.Harmony,
-		thinkMsgs, nil, false, "none", 450, 0.2,
+		thinkMsgs, nil, false, EffectiveEffort(thinker, ""), 450, 0.2,
 		client.Callbacks{OnContent: func(t string) { ch <- streamEvent{kind: "tok", text: t} }},
 	)
 	if err != nil {
@@ -2137,10 +2196,13 @@ func runPairLoop(
 		}
 		ch <- streamEvent{kind: "phase", role: "builder", label: builder.Key, text: phase}
 		roundDone := false
+		builderEffort := EffectiveEffort(builder, "")
+		builderMax := EffectiveMaxTokens(builder, cfg.MaxTokens)
+		builderTemp := EffectiveTemp(builder, cfg.Temperature)
 		for step := 0; step < 8; step++ {
 			res, err := client.StreamChat(
 				ctx, builder.Endpoint, builder.ID, builder.Harmony,
-				workMsgs, schemas, cfg.UseTools, "none", cfg.MaxTokens, cfg.Temperature,
+				workMsgs, schemas, cfg.UseTools, builderEffort, builderMax, builderTemp,
 				client.Callbacks{
 					OnContent:   func(t string) { ch <- streamEvent{kind: "tok", text: t} },
 					OnReasoning: func(t string) { ch <- streamEvent{kind: "think", text: t} },
@@ -2228,7 +2290,7 @@ func runPairLoop(
 		}
 		revRes, err := client.StreamChat(
 			ctx, thinker.Endpoint, thinker.ID, thinker.Harmony,
-			reviewMsgs, nil, false, "none", 220, 0.1,
+			reviewMsgs, nil, false, EffectiveEffort(thinker, ""), 220, 0.1,
 			client.Callbacks{},
 		)
 		if err != nil {

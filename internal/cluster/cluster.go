@@ -110,39 +110,74 @@ func probeOllama(baseURL string) (bool, int64, []string, string) {
 	base := strings.TrimRight(baseURL, "/")
 	t0 := time.Now()
 	resp, err := probeClient.Get(base + "/api/tags")
-	if err != nil {
-		return false, 0, nil, ""
-	}
-	ms := time.Since(t0).Milliseconds()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	resp.Body.Close()
-	if err != nil || resp.StatusCode != http.StatusOK {
-		return false, 0, nil, ""
-	}
-	var tags struct {
-		Models []struct {
-			Name string `json:"name"`
-		} `json:"models"`
-	}
-	_ = json.Unmarshal(body, &tags)
-	var names []string
-	for _, m := range tags.Models {
-		names = append(names, m.Name)
-	}
-	active := ""
-	if pResp, err := probeClient.Get(base + "/api/ps"); err == nil {
-		pb, _ := io.ReadAll(io.LimitReader(pResp.Body, 32*1024))
-		pResp.Body.Close()
-		var ps struct {
-			Models []struct {
-				Name string `json:"name"`
-			} `json:"models"`
+	if err == nil {
+		ms := time.Since(t0).Milliseconds()
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		resp.Body.Close()
+		if readErr == nil && resp.StatusCode == http.StatusOK {
+			var tags struct {
+				Models []struct {
+					Name string `json:"name"`
+				} `json:"models"`
+			}
+			_ = json.Unmarshal(body, &tags)
+			var names []string
+			for _, m := range tags.Models {
+				names = append(names, m.Name)
+			}
+			active := ""
+			if pResp, err := probeClient.Get(base + "/api/ps"); err == nil {
+				pb, _ := io.ReadAll(io.LimitReader(pResp.Body, 32*1024))
+				pResp.Body.Close()
+				var ps struct {
+					Models []struct {
+						Name string `json:"name"`
+					} `json:"models"`
+				}
+				if json.Unmarshal(pb, &ps) == nil && len(ps.Models) > 0 {
+					active = ps.Models[0].Name
+				}
+			}
+			return true, ms, names, active
 		}
-		if json.Unmarshal(pb, &ps) == nil && len(ps.Models) > 0 {
-			active = ps.Models[0].Name
+	}
+	// Fallback for OpenAI-compatible engines (Strata, PolyStrata, llama-server).
+	t0 = time.Now()
+	if hResp, err := probeClient.Get(base + "/health"); err == nil {
+		hb, _ := io.ReadAll(io.LimitReader(hResp.Body, 4096))
+		hResp.Body.Close()
+		if hResp.StatusCode == http.StatusOK {
+			ms := time.Since(t0).Milliseconds()
+			var h struct {
+				Model string `json:"model"`
+			}
+			_ = json.Unmarshal(hb, &h)
+			var names []string
+			if h.Model != "" {
+				names = []string{h.Model}
+			}
+			if mResp, err := probeClient.Get(base + "/v1/models"); err == nil {
+				mb, _ := io.ReadAll(io.LimitReader(mResp.Body, 64*1024))
+				mResp.Body.Close()
+				var ml struct {
+					Data []struct {
+						ID string `json:"id"`
+					} `json:"data"`
+				}
+				if json.Unmarshal(mb, &ml) == nil && len(ml.Data) > 0 {
+					names = nil
+					for _, item := range ml.Data {
+						names = append(names, item.ID)
+					}
+					if h.Model == "" {
+						h.Model = ml.Data[0].ID
+					}
+				}
+			}
+			return true, ms, names, h.Model
 		}
 	}
-	return true, ms, names, active
+	return false, 0, nil, ""
 }
 
 func Probe(cfg config.Config) Snapshot {

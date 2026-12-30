@@ -7,14 +7,17 @@ import (
 )
 
 type ModelConfig struct {
-	Key          string   `json:"key"`
-	ID           string   `json:"id"`
-	Role         string   `json:"role,omitempty"` // "builder", "thinker", "moe"
-	BlobPath     string   `json:"blob_path"`
-	DefaultThink string   `json:"default_think"`
-	Harmony      bool     `json:"harmony"`
-	Endpoint     string   `json:"endpoint,omitempty"`
-	Args         []string `json:"args"`
+	Key               string   `json:"key"`
+	ID                string   `json:"id"`
+	Role              string   `json:"role,omitempty"` // "builder", "thinker", "moe"
+	BlobPath          string   `json:"blob_path"`
+	DefaultThink      string   `json:"default_think"`
+	Harmony           bool     `json:"harmony"`
+	Endpoint          string   `json:"endpoint,omitempty"`
+	FallbackEndpoints []string `json:"fallback_endpoints,omitempty"`
+	MaxTokens         int      `json:"max_tokens,omitempty"`
+	Temperature       *float64 `json:"temperature,omitempty"`
+	Args              []string `json:"args"`
 }
 
 type ClusterConfig struct {

@@ -50,6 +50,9 @@ Chat, Pipe & Sessions:
   juthi -r [name]               Resume last (or named) saved session in TUI
   juthi sessions                List saved sessions
   juthi cluster                 Live status across both laptops & MCP bridges
+  juthi doctor                  Health, latency, Auto-Solo/Pair & RAG diagnostic
+  juthi bench [model-key]       Quick live tok/s + JSON tool-call sanity probe
+  juthi export-sft [out.jsonl]  Export saved sessions as OpenAI JSONL for LoRA
   juthi update [--win]          Pull (if clean), test, and rebuild juthi (+ optional juthi.exe)
   juthi all "prompt"            Broadcast read-only prompt to all 4 bridge agents
   juthi ask <agent> "prompt"    Query desktop:agy|juthi:agy|juthi:qwen|juthi:opencode
@@ -60,7 +63,7 @@ Flags:
   -m, --model <key|id>          Model preset from config.json
   --think off|low|med|high      Reasoning effort override
   --temp <0..2>                 Sampling temperature (default: 0.3)
-  --max-tokens N                Max output tokens (default: 2048)
+  --max-tokens N                Max output tokens (default: 4096)
   --system "prompt"             Custom system prompt override
   --rag                         Auto-inject top 3 RAG chunks
   --pair                        Auto Thinker→Builder collaboration on every prompt
@@ -91,7 +94,7 @@ func main() {
 	useTools := true
 	showThink := false
 	autoYes := false
-	maxTokens := 2048
+	maxTokens := 4096
 	temperature := 0.3
 	systemExtra := ""
 	resumeName := ""
@@ -108,17 +111,17 @@ func main() {
 		case "-h", "--help", "help":
 			printHelp()
 			return
-		case "init", "setup", "guide", "kb", "start", "stop", "status", "index", "search", "sessions", "rag-stats", "cluster", "update", "all", "broadcast", "ask":
+		case "init", "setup", "guide", "kb", "start", "stop", "status", "index", "search", "sessions", "rag-stats", "cluster", "doctor", "bench", "export-sft", "update", "all", "broadcast", "ask":
 			if cmd == "" {
 				cmd = args[i]
-				if cmd == "start" && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				if (cmd == "start" || cmd == "bench") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 					p, ok := engine.ParsePreset(app, args[i+1])
 					if !ok {
 						fatal("unknown model `%s` (check %s)", args[i+1], config.Path())
 					}
 					preset = p
 					i++
-				} else if cmd == "index" || cmd == "kb" || cmd == "ask" || cmd == "update" {
+				} else if cmd == "index" || cmd == "kb" || cmd == "ask" || cmd == "update" || cmd == "export-sft" {
 					for i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 						i++
 						extraPaths = append(extraPaths, args[i])
@@ -303,10 +306,23 @@ func main() {
 		return
 	case "cluster":
 		s := cluster.Probe(app)
-		fmt.Printf("local (%s):\n  ollama: %v (%d ms) active=%s models=%v\n  bridge: %v\n",
+		fmt.Printf("local (%s):\n  engine: %v (%d ms) active=%s models=%v\n  bridge: %v\n",
 			s.LocalNode, s.LocalOllamaUp, s.LocalOllamaMs, emptyDash(s.LocalActiveModel), s.LocalModels, s.LocalBridgeUp)
-		fmt.Printf("peer (%s):\n  ollama: %v (%d ms) active=%s models=%v\n  bridge: %v\n",
+		fmt.Printf("peer (%s):\n  engine: %v (%d ms) active=%s models=%v\n  bridge: %v\n",
 			s.PeerNode, s.PeerOllamaUp, s.PeerOllamaMs, emptyDash(s.PeerActiveModel), s.PeerModels, s.PeerBridgeUp)
+		return
+	case "doctor":
+		handleDoctor(app)
+		return
+	case "bench":
+		handleBench(app, preset)
+		return
+	case "export-sft":
+		outPath := "juthi_sft_dataset.jsonl"
+		if len(extraPaths) > 0 {
+			outPath = extraPaths[0]
+		}
+		handleExportSFT(outPath)
 		return
 	case "update":
 		handleUpdate(extraPaths)
@@ -517,41 +533,65 @@ func runOneShot(cfg tui.Config, prompt string, saveName string) {
 		tp, ok1 := engine.ParsePreset(cfg.App, cfg.PairThinkerKey)
 		bp, ok2 := engine.ParsePreset(cfg.App, cfg.PairBuilderKey)
 		if ok1 && ok2 && tp.Endpoint != "" && bp.Endpoint != "" && tp.Key != bp.Key {
-			pairThinker = tp
-			pairActive = true
-			maxRounds = cfg.PairMaxRounds
-			if maxRounds <= 0 {
-				maxRounds = 2
-			}
-			thinkSys := "You are the Thinker/Architect paired with a Builder agent that has read_file, write_file, edit_file, bash, search_kb. Emit a tight actionable build brief (max 8 lines): goal, files/commands, and verification check. Never tell Builder to read bearer token files or use self-matching pkill -f patterns."
-			if !cfg.UseTools {
-				thinkSys = "You are the Thinker paired with a Builder agent (tools disabled). Produce a concise structured plan (max 5 short lines). No fluff."
-			}
-			fmt.Fprintf(os.Stderr, "\x1b[35m[thinker: %s (%s)]\x1b[0m\n", tp.Key, tp.ID)
-			thinkRes, err := client.StreamChat(
-				context.Background(), tp.Endpoint, tp.ID, tp.Harmony,
-				[]map[string]any{
-					{"role": "system", "content": thinkSys},
-					{"role": "user", "content": userText},
-				},
-				nil, false, "none", 450, 0.2,
-				client.Callbacks{OnContent: func(t string) { fmt.Print(t) }},
-			)
-			fmt.Println()
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "\x1b[33m[thinker unavailable: %v — running builder directly]\x1b[0m\n", err)
-			} else {
-				planText = strings.TrimSpace(thinkRes.Content)
-				fmt.Fprintf(os.Stderr, "\x1b[2m[thinker %.2fs | %.1f tok/s]\x1b[0m\n\x1b[36m[builder: %s (%s)]\x1b[0m\n",
-					thinkRes.Elapsed.Seconds(), thinkRes.TokPerSec, bp.Key, bp.ID)
-				msgs[len(msgs)-1] = map[string]any{
-					"role":    "user",
-					"content": fmt.Sprintf("%s\n\n<thinker_plan model=\"%s\">\n%s\n</thinker_plan>\nRules: never read/print bearer token files into context (reference paths in code only); use Authorization: Bearer headers and JSON-RPC POST for MCP; never use self-matching pkill -f. Execute cleanly using tools if needed and verify.", userText, tp.Key, planText),
+			tEP, tOK, _, _ := engine.ResolveEndpoint(tp)
+			bEP, bOK, _, _ := engine.ResolveEndpoint(bp)
+			if tOK && bOK {
+				tp.Endpoint = tEP
+				bp.Endpoint = bEP
+				pairThinker = tp
+				pairActive = true
+				maxRounds = cfg.PairMaxRounds
+				if maxRounds <= 0 {
+					maxRounds = 2
 				}
+				thinkSys := "You are the Thinker/Architect paired with a Builder agent that has read_file, write_file, edit_file, bash, search_kb. Emit a tight actionable build brief (max 8 lines): goal, files/commands, and verification check. Never tell Builder to read bearer token files or use self-matching pkill -f patterns."
+				if !cfg.UseTools {
+					thinkSys = "You are the Thinker paired with a Builder agent (tools disabled). Produce a concise structured plan (max 5 short lines). No fluff."
+				}
+				fmt.Fprintf(os.Stderr, "\x1b[35m[thinker: %s (%s)]\x1b[0m\n", tp.Key, tp.ID)
+				thinkRes, err := client.StreamChat(
+					context.Background(), tp.Endpoint, tp.ID, tp.Harmony,
+					[]map[string]any{
+						{"role": "system", "content": thinkSys},
+						{"role": "user", "content": userText},
+					},
+					nil, false, tui.EffectiveEffort(tp, ""), 450, 0.2,
+					client.Callbacks{OnContent: func(t string) { fmt.Print(t) }},
+				)
+				fmt.Println()
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "\x1b[33m[thinker unavailable: %v — running builder directly]\x1b[0m\n", err)
+				} else {
+					planText = strings.TrimSpace(thinkRes.Content)
+					fmt.Fprintf(os.Stderr, "\x1b[2m[thinker %.2fs | %.1f tok/s]\x1b[0m\n\x1b[36m[builder: %s (%s)]\x1b[0m\n",
+						thinkRes.Elapsed.Seconds(), thinkRes.TokPerSec, bp.Key, bp.ID)
+					msgs[len(msgs)-1] = map[string]any{
+						"role":    "user",
+						"content": fmt.Sprintf("%s\n\n<thinker_plan model=\"%s\">\n%s\n</thinker_plan>\nRules: never read/print bearer token files into context (reference paths in code only); use Authorization: Bearer headers and JSON-RPC POST for MCP; never use self-matching pkill -f. Execute cleanly using tools if needed and verify.", userText, tp.Key, planText),
+					}
+				}
+				cfg.Endpoint = bp.Endpoint
+				cfg.Preset = bp
+				cfg.Think = tui.EffectiveEffort(bp, "")
+				cfg.MaxTokens = tui.EffectiveMaxTokens(bp, cfg.MaxTokens)
+				cfg.Temperature = tui.EffectiveTemp(bp, cfg.Temperature)
+			} else if bOK {
+				fmt.Fprintf(os.Stderr, "\x1b[33m[auto-solo: thinker (%s) offline → running %s solo]\x1b[0m\n", tp.Key, bp.Key)
+				cfg.Endpoint = bEP
+				cfg.Preset = bp
+				cfg.Think = tui.EffectiveEffort(bp, "")
+				cfg.MaxTokens = tui.EffectiveMaxTokens(bp, cfg.MaxTokens)
+				cfg.Temperature = tui.EffectiveTemp(bp, cfg.Temperature)
+			} else if tOK {
+				fmt.Fprintf(os.Stderr, "\x1b[33m[auto-solo: builder (%s) offline → running %s solo]\x1b[0m\n", bp.Key, tp.Key)
+				cfg.Endpoint = tEP
+				cfg.Preset = tp
+				cfg.Think = tui.EffectiveEffort(tp, "")
+				cfg.MaxTokens = tui.EffectiveMaxTokens(tp, cfg.MaxTokens)
+				cfg.Temperature = tui.EffectiveTemp(tp, cfg.Temperature)
+			} else {
+				fatal("both thinker (%s) and builder (%s) are unreachable — run `juthi doctor`", tp.Key, bp.Key)
 			}
-			cfg.Endpoint = bp.Endpoint
-			cfg.Preset = bp
-			cfg.Think = "none"
 		}
 	}
 
@@ -691,7 +731,7 @@ func runOneShot(cfg tui.Config, prompt string, saveName string) {
 				{"role": "system", "content": "You are the strict Thinker reviewer. Inspect the ACTUAL tool trace (do not trust claims alone). Reply with `DONE: <1-line confirmation>` ONLY if the tool trace proves every requested file was created/edited AND verified cleanly (no truncation, no failed exit codes). If any requested write_file/edit_file or verification is missing or failed, reply `FIX: <exact tool action to run>`."},
 				{"role": "user", "content": fmt.Sprintf("Original request: %s\n\nTool trace:\n%s\n\nBuilder summary:\n%s", prompt, trace, replyPreview)},
 			},
-			nil, false, "none", 220, 0.1,
+			nil, false, tui.EffectiveEffort(pairThinker, ""), 220, 0.1,
 			client.Callbacks{OnContent: func(t string) { fmt.Print(t) }},
 		)
 		fmt.Println()
@@ -871,6 +911,133 @@ func handleUpdate(args []string) {
 		}
 	}
 	fmt.Println("✓ juthi updated cleanly")
+}
+
+func handleDoctor(app config.Config) {
+	fmt.Printf("juthi doctor · node=%s · config=%s\n\n", emptyDash(app.Cluster.NodeName), config.Path())
+	fmt.Println("Models:")
+	onlineByKey := map[string]string{}
+	for _, m := range app.Models {
+		p := engine.FromConfig(m)
+		ep, ok, ms, active := engine.ResolveEndpoint(p)
+		status := "OFFLINE"
+		if ok {
+			status = fmt.Sprintf("ONLINE (%dms)", ms)
+			onlineByKey[m.Key] = ep
+		}
+		fb := ""
+		if len(m.FallbackEndpoints) > 0 {
+			fb = fmt.Sprintf(" fallbacks=%d", len(m.FallbackEndpoints))
+		}
+		fmt.Printf("  [%-13s] %-18s %-26s think=%-4s ep=%s%s active=%s\n",
+			status, m.Key, m.ID, emptyDash(m.DefaultThink), ep, fb, emptyDash(active))
+	}
+
+	fmt.Println("\nCollaboration Mode:")
+	tk, bk := app.Cluster.ThinkerModel, app.Cluster.BuilderModel
+	_, tUp := onlineByKey[tk]
+	_, bUp := onlineByKey[bk]
+	switch {
+	case app.Cluster.PairMode && tUp && bUp:
+		fmt.Printf("  DUAL PAIR READY: Thinker=%s ⇄ Builder=%s\n", tk, bk)
+	case app.Cluster.PairMode && bUp:
+		fmt.Printf("  AUTO-SOLO: Thinker=%s offline → runs %s solo (auto-upgrades when online)\n", tk, bk)
+	case app.Cluster.PairMode && tUp:
+		fmt.Printf("  AUTO-SOLO: Builder=%s offline → runs %s solo (auto-upgrades when online)\n", bk, tk)
+	case app.Cluster.PairMode:
+		fmt.Printf("  OFFLINE: Neither %s nor %s reachable\n", tk, bk)
+	default:
+		fmt.Printf("  SOLO (pair_mode=false): default=%s\n", app.DefaultModel)
+	}
+
+	fmt.Println("\nMCP Bridges:")
+	s := cluster.Probe(app)
+	fmt.Printf("  local (%s):  bridge=%v\n", s.LocalNode, s.LocalBridgeUp)
+	fmt.Printf("  peer  (%s):  bridge=%v\n", s.PeerNode, s.PeerBridgeUp)
+
+	fmt.Println("\nRAG Index:")
+	p := rag.IndexPath()
+	if fi, err := os.Stat(p); err != nil {
+		fmt.Printf("  MISSING (%s) — run `juthi index`\n", p)
+	} else if idx, err := rag.Load(); err != nil {
+		fmt.Printf("  ERROR (%v)\n", err)
+	} else {
+		fmt.Printf("  OK · %d files -> %d chunks (%d terms) · %.2f MB · %s\n",
+			idx.FileCount, len(idx.Chunks), len(idx.DF), float64(fi.Size())/(1024*1024), fi.ModTime().Format("2006-01-02 15:04"))
+	}
+}
+
+func handleBench(app config.Config, preset engine.Preset) {
+	ep, ok, ms, _ := engine.ResolveEndpoint(preset)
+	if !ok {
+		fatal("model `%s` unreachable at %s", preset.Key, ep)
+	}
+	effort := tui.EffectiveEffort(preset, "")
+	fmt.Printf("Benchmarking %s (%s) @ %s (%dms ping, think=%s)...\n", preset.Key, preset.ID, ep, ms, effort)
+	res, err := client.StreamChat(
+		context.Background(), ep, preset.ID, preset.Harmony,
+		[]map[string]any{{"role": "user", "content": `Return ONLY valid JSON: {"ok":true,"node":"juthi","n":3}`}},
+		nil, false, effort, 128, 0.0, client.Callbacks{},
+	)
+	if err != nil {
+		fatal("bench text failed: %v", err)
+	}
+	var obj map[string]any
+	jsonOK := json.Unmarshal([]byte(strings.TrimSpace(res.Content)), &obj) == nil && obj["ok"] == true
+	fmt.Printf("  json_strict: pass=%v | %.2fs | %.1f tok/s | in=%d out=%d | reply=%q\n",
+		jsonOK, res.Elapsed.Seconds(), res.TokPerSec, res.PromptTokens, res.OutputTokens, strings.TrimSpace(res.Content))
+
+	tcRes, err := client.StreamChat(
+		context.Background(), ep, preset.ID, preset.Harmony,
+		[]map[string]any{{"role": "user", "content": "Call read_file on /tmp/demo.txt lines 1 to 10."}},
+		tools.Schemas(), true, effort, 256, 0.0, client.Callbacks{},
+	)
+	if err != nil {
+		fatal("bench tool failed: %v", err)
+	}
+	tcOK := len(tcRes.ToolCalls) > 0 && tcRes.ToolCalls[0].Name == "read_file"
+	detail := tcRes.Content
+	if len(tcRes.ToolCalls) > 0 {
+		detail = fmt.Sprintf("%s(%s)", tcRes.ToolCalls[0].Name, tcRes.ToolCalls[0].Arguments)
+	}
+	fmt.Printf("  tool_call:   pass=%v | %.2fs | %.1f tok/s | %s\n",
+		tcOK, tcRes.Elapsed.Seconds(), tcRes.TokPerSec, detail)
+}
+
+func handleExportSFT(outPath string) {
+	list, err := session.List()
+	if err != nil {
+		fatal("%v", err)
+	}
+	var out strings.Builder
+	kept := 0
+	for _, s := range list {
+		if len(s.Messages) < 2 {
+			continue
+		}
+		var clean []map[string]any
+		for _, m := range s.Messages {
+			role, _ := m["role"].(string)
+			content, _ := m["content"].(string)
+			if (role == "system" || role == "user" || role == "assistant") && strings.TrimSpace(content) != "" {
+				clean = append(clean, map[string]any{"role": role, "content": content})
+			}
+		}
+		if len(clean) < 2 {
+			continue
+		}
+		b, err := json.Marshal(map[string]any{"messages": clean, "model": s.Model, "session": s.Name})
+		if err != nil {
+			continue
+		}
+		out.Write(b)
+		out.WriteByte('\n')
+		kept++
+	}
+	if err := os.WriteFile(outPath, []byte(out.String()), 0o644); err != nil {
+		fatal("%v", err)
+	}
+	fmt.Printf("Exported %d sessions -> %s (ready for QLoRA/SFT curation)\n", kept, outPath)
 }
 
 func emptyDash(s string) string {

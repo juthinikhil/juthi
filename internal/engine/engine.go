@@ -34,26 +34,32 @@ var healthClient = &http.Client{
 }
 
 type Preset struct {
-	Key          string
-	ID           string
-	Role         string
-	BlobPath     string
-	DefaultThink string
-	Harmony      bool
-	Endpoint     string
-	Args         []string
+	Key               string
+	ID                string
+	Role              string
+	BlobPath          string
+	DefaultThink      string
+	Harmony           bool
+	Endpoint          string
+	FallbackEndpoints []string
+	MaxTokens         int
+	Temperature       *float64
+	Args              []string
 }
 
 func FromConfig(m config.ModelConfig) Preset {
 	return Preset{
-		Key:          m.Key,
-		ID:           m.ID,
-		Role:         m.Role,
-		BlobPath:     m.BlobPath,
-		DefaultThink: m.DefaultThink,
-		Harmony:      m.Harmony,
-		Endpoint:     m.Endpoint,
-		Args:         m.Args,
+		Key:               m.Key,
+		ID:                m.ID,
+		Role:              m.Role,
+		BlobPath:          m.BlobPath,
+		DefaultThink:      m.DefaultThink,
+		Harmony:           m.Harmony,
+		Endpoint:          m.Endpoint,
+		FallbackEndpoints: m.FallbackEndpoints,
+		MaxTokens:         m.MaxTokens,
+		Temperature:       m.Temperature,
+		Args:              m.Args,
 	}
 }
 
@@ -240,8 +246,93 @@ func Stop(app config.Config) error {
 	return nil
 }
 
+// ProbeEndpoint checks /health, /v1/models, and /api/tags (supports Strata, PolyStrata, llama-server, Ollama).
+func ProbeEndpoint(endpoint string) (bool, int64, string) {
+	base := strings.TrimRight(strings.TrimSpace(endpoint), "/")
+	if base == "" {
+		return false, 0, ""
+	}
+	client := &http.Client{Timeout: 800 * time.Millisecond}
+	t0 := time.Now()
+	if resp, err := client.Get(base + "/health"); err == nil {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			var h struct {
+				Status string `json:"status"`
+				Model  string `json:"model"`
+			}
+			_ = json.Unmarshal(body, &h)
+			if h.Status == "" || strings.EqualFold(h.Status, "ok") {
+				return true, time.Since(t0).Milliseconds(), h.Model
+			}
+		}
+	}
+	t0 = time.Now()
+	if resp, err := client.Get(base + "/v1/models"); err == nil {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			var ml struct {
+				Data []struct {
+					ID string `json:"id"`
+				} `json:"data"`
+			}
+			if json.Unmarshal(body, &ml) == nil && len(ml.Data) > 0 {
+				return true, time.Since(t0).Milliseconds(), ml.Data[0].ID
+			}
+			return true, time.Since(t0).Milliseconds(), ""
+		}
+	}
+	t0 = time.Now()
+	if resp, err := client.Get(base + "/api/tags"); err == nil {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			var tags struct {
+				Models []struct {
+					Name string `json:"name"`
+				} `json:"models"`
+			}
+			_ = json.Unmarshal(body, &tags)
+			model := ""
+			if len(tags.Models) > 0 {
+				model = tags.Models[0].Name
+			}
+			return true, time.Since(t0).Milliseconds(), model
+		}
+	}
+	return false, 0, ""
+}
+
+// ResolveEndpoint returns the first healthy URL among p.Endpoint and p.FallbackEndpoints.
+func ResolveEndpoint(p Preset) (string, bool, int64, string) {
+	candidates := make([]string, 0, 1+len(p.FallbackEndpoints))
+	if p.Endpoint != "" {
+		candidates = append(candidates, p.Endpoint)
+	}
+	candidates = append(candidates, p.FallbackEndpoints...)
+	for _, ep := range candidates {
+		clean := strings.TrimRight(strings.TrimSpace(ep), "/")
+		if clean == "" {
+			continue
+		}
+		if ok, ms, active := ProbeEndpoint(clean); ok {
+			return clean, true, ms, active
+		}
+	}
+	if len(candidates) > 0 {
+		return strings.TrimRight(strings.TrimSpace(candidates[0]), "/"), false, 0, ""
+	}
+	return "", false, 0, ""
+}
+
 func Start(app config.Config, p Preset, logFn func(string)) (string, error) {
 	if p.Endpoint != "" {
+		ep, ok, _, _ := ResolveEndpoint(p)
+		if ok {
+			return ep, nil
+		}
 		return strings.TrimRight(p.Endpoint, "/"), nil
 	}
 	if ep, ok := warmEndpoint(app, p); ok {
